@@ -1,0 +1,40 @@
+name: LiveCaptionPlayer
+options:
+  bundleIdPrefix: com.huahua
+  deploymentTarget:
+    iOS: "17.4"
+packages:
+  WhisperKit:
+    url: https://github.com/argmaxinc/WhisperKit
+    from: "1.0.0"
+targets:
+  LiveCaptionPlayer:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.4"
+    sources:
+      - path: LiveCaptionPlayer
+    info:
+      path: LiveCaptionPlayer/Info.plist
+      properties:
+        CFBundleDisplayName: 实时字幕播放器
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.huahua.LiveCaptionPlayer
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGNING_ALLOWED: NO
+    dependencies:
+      - package: WhisperKit
+        product: WhisperKit
