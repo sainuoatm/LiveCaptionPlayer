@@ -29,6 +29,7 @@ jobs:
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -r LiveCaptionPlayer-unsigned.ipa Payload
+          unzip -l LiveCaptionPlayer-unsigned.ipa | grep -q "Payload/LiveCaptionPlayer.app/" || { echo "IPA structure invalid"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: LiveCaptionPlayer-unsigned-ipa
