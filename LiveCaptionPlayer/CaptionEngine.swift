@@ -83,6 +83,8 @@ final class CaptionEngine: ObservableObject {
     private var worker: Task<Void, Never>?
     var language: CaptionLanguage = .japanese
     var enabled = true
+    var displayDelay: Double = 0
+    private var pending: [(line: CaptionLine, release: Date)] = []
 
     private let sampleRate = 16000
     private var windowSamples: Int { sampleRate * 4 }      // 4 秒窗口
@@ -153,6 +155,16 @@ final class CaptionEngine: ObservableObject {
     func reset() {
         lock.lock(); buffer.removeAll(); lock.unlock()
         lines = []
+        pending = []
+    }
+
+    private func flushPending() {
+        let now = Date()
+        while let first = pending.first, first.release <= now {
+            lines.append(first.line)
+            pending.removeFirst()
+        }
+        if lines.count > 2 { lines.removeFirst(lines.count - 2) }
     }
 
     private func startWorkerIfNeeded() {
@@ -160,6 +172,7 @@ final class CaptionEngine: ObservableObject {
         worker = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
+                self.flushPending()
                 await self.processOnce()
                 try? await Task.sleep(nanoseconds: 300_000_000)
             }
@@ -187,9 +200,10 @@ final class CaptionEngine: ObservableObject {
         let text = results.map(\.text).joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return }
-        if lines.last?.original != text {
-            lines.append(CaptionLine(original: text, translated: nil))
-            if lines.count > 2 { lines.removeFirst(lines.count - 2) }
+        if lines.last?.original != text, pending.last?.line.original != text {
+            pending.append((CaptionLine(original: text, translated: nil),
+                            Date().addingTimeInterval(max(displayDelay, 0))))
         }
+        flushPending()
     }
 }

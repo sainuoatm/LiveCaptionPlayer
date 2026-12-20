@@ -1,5 +1,11 @@
 import SwiftUI
 import Translation
+import UIKit
+
+enum CaptionPosition: String, CaseIterable, Identifiable {
+    case bottom = "底部", top = "顶部"
+    var id: String { rawValue }
+}
 
 struct ContentView: View {
     @StateObject private var vm = PlayerViewModel()
@@ -11,109 +17,72 @@ struct ContentView: View {
     @AppStorage("displayMode") private var displayModeRaw = CaptionDisplayMode.bilingual.rawValue
     @AppStorage("captionsOn") private var captionsOn = true
     @AppStorage("fontSize") private var fontSize = 20.0
+    @AppStorage("captionOpacity") private var captionOpacity = 0.65
+    @AppStorage("captionPosition") private var positionRaw = CaptionPosition.bottom.rawValue
+    @AppStorage("captionDelay") private var captionDelay = 0.0
     @AppStorage("downloadEndpoint") private var endpointRaw = DownloadEndpoint.mirror.rawValue
     @State private var showSettings = false
+    @State private var showFullscreen = false
     @State private var scrubbing = false
     @State private var scrubValue = 0.0
 
     private var displayMode: CaptionDisplayMode {
         CaptionDisplayMode(rawValue: displayModeRaw) ?? .bilingual
     }
+    private var position: CaptionPosition {
+        CaptionPosition(rawValue: positionRaw) ?? .bottom
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                ZStack(alignment: .bottom) {
-                    PlayerLayerView(player: vm.player)
-                        .aspectRatio(16 / 9, contentMode: .fit)
-                        .background(Color.black)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    if captionsOn, !captions.lines.isEmpty {
-                        VStack(spacing: 2) {
-                            ForEach(captions.lines) { line in
-                                VStack(spacing: 1) {
-                                    if displayMode != .chineseOnly || line.translated == nil {
-                                        Text(line.original)
-                                            .font(.system(size: max(fontSize - 5, 12)))
-                                            .foregroundStyle(.white.opacity(0.85))
-                                    }
-                                    if displayMode != .originalOnly, let translated = line.translated {
-                                        Text(translated)
-                                            .font(.system(size: fontSize, weight: .semibold))
-                                            .foregroundStyle(.white)
-                                    }
-                                }
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 10).padding(.vertical, 3)
-                                .background(Color.black.opacity(0.65))
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                            }
-                        }
-                        .padding(.bottom, 10).padding(.horizontal, 8)
-                    }
-                }
+            VStack(spacing: 0) {
+                videoArea(fullscreen: false)
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.black)
 
-                HStack {
-                    Button { vm.togglePlay() } label: {
-                        Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill").font(.title2)
-                    }
-                    Text(format(scrubbing ? scrubValue : vm.currentTime)).font(.caption.monospacedDigit())
-                    Slider(value: Binding(
-                        get: { scrubbing ? scrubValue : vm.currentTime },
-                        set: { scrubValue = $0 }
-                    ), in: 0...max(vm.duration, 1)) { editing in
-                        scrubbing = editing
-                        if !editing { vm.seek(to: scrubValue) }
-                    }
-                    Text(format(vm.duration)).font(.caption.monospacedDigit())
-                    Menu("\(vm.rate, specifier: "%.2g")x") {
-                        ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
-                            Button("\(r, specifier: "%.2g")x") { vm.setRate(r) }
-                        }
-                    }
-                }
+                controlBar
+                    .padding(.horizontal, 12).padding(.vertical, 6)
 
-                HStack {
+                HStack(spacing: 8) {
                     TextField("粘贴视频直链（mp4 / m3u8）", text: $urlText)
                         .textFieldStyle(.roundedBorder)
                         .autocapitalization(.none).autocorrectionDisabled()
                         .keyboardType(.URL)
+                    Button {
+                        if let s = UIPasteboard.general.string { urlText = s }
+                    } label: { Image(systemName: "doc.on.clipboard") }
+                        .buttonStyle(.bordered)
                     Button("播放") { play(urlText) }.buttonStyle(.borderedProminent)
                 }
+                .padding(.horizontal, 12)
 
                 if let error = vm.errorMessage {
                     Text(error).foregroundStyle(.red).font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12).padding(.top, 4)
                 }
-                modelStatusView
 
-                if !history.isEmpty {
-                    List {
-                        Section("历史记录") {
-                            ForEach(history, id: \.self) { item in
-                                Button(item) { urlText = item; play(item) }
-                                    .lineLimit(1).font(.footnote)
-                            }
-                            .onDelete { idx in
-                                history.remove(atOffsets: idx)
-                                UserDefaults.standard.set(history, forKey: "urlHistory")
-                            }
-                        }
-                    }
-                    .listStyle(.plain)
-                }
-                Spacer()
+                modelCard
+                    .padding(.horizontal, 12).padding(.top, 8)
+
+                historyList
             }
-            .padding()
-            .navigationTitle("实时字幕播放器")
+            .navigationTitle("实时字幕")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                ToolbarItem(placement: .topBarTrailing) { captionQuickMenu }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                }
             }
             .onChange(of: captionsOn) { _, _ in applySettings() }
+            .onChange(of: languageRaw) { _, _ in applySettings() }
+            .onChange(of: captionDelay) { _, _ in applySettings() }
             .translationTask(
                 source: Locale.Language(identifier: "ja"),
                 target: Locale.Language(identifier: "zh-Hans")
             ) { session in
-                // 首次会提示下载日→中语言包，之后离线翻译
                 try? await session.prepareTranslation()
                 while !Task.isCancelled {
                     let pending = captions.lines.filter { $0.translated == nil }
@@ -127,6 +96,7 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showSettings) { settings }
+            .fullScreenCover(isPresented: $showFullscreen) { fullscreenView }
             .onAppear {
                 vm.captions = captions
                 applySettings()
@@ -135,19 +105,221 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - 视频区与字幕叠加
+
+    @ViewBuilder
+    private func videoArea(fullscreen: Bool) -> some View {
+        ZStack(alignment: position == .bottom ? .bottom : .top) {
+            PlayerLayerView(player: vm.player)
+            if captionsOn, !captions.lines.isEmpty {
+                VStack(spacing: 2) {
+                    ForEach(captions.lines) { line in
+                        VStack(spacing: 1) {
+                            if displayMode != .chineseOnly || line.translated == nil {
+                                Text(line.original)
+                                    .font(.system(size: max(fontSize - 5, 12)))
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                            if displayMode != .originalOnly, let translated = line.translated {
+                                Text(translated)
+                                    .font(.system(size: fontSize, weight: .semibold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 10).padding(.vertical, 3)
+                        .background(Color.black.opacity(captionOpacity))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(position == .bottom ? .bottom : .top, fullscreen ? 56 : 10)
+                .padding(.horizontal, 8)
+            }
+        }
+    }
+
+    private var fullscreenView: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.ignoresSafeArea()
+            videoArea(fullscreen: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) {
+                HStack {
+                    Spacer()
+                    captionQuickMenu.foregroundStyle(.white)
+                    Button { showFullscreen = false } label: {
+                        Image(systemName: "xmark.circle.fill").font(.title2)
+                    }.foregroundStyle(.white)
+                }
+                .padding(.horizontal, 16).padding(.top, 8)
+                Spacer()
+                controlBar
+                    .padding(.horizontal, 16).padding(.bottom, 12)
+                    .foregroundStyle(.white)
+            }
+        }
+        .onAppear { requestOrientation(.landscapeRight) }
+        .onDisappear { requestOrientation(.portrait) }
+    }
+
+    private func requestOrientation(_ orientation: UIInterfaceOrientation) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientation == .portrait ? .portrait : .landscape))
+    }
+
+    // MARK: - 控制条
+
+    private var controlBar: some View {
+        HStack(spacing: 10) {
+            Button { vm.togglePlay() } label: {
+                Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill").font(.title3)
+            }
+            Text(format(scrubbing ? scrubValue : vm.currentTime)).font(.caption.monospacedDigit())
+            Slider(value: Binding(
+                get: { scrubbing ? scrubValue : vm.currentTime },
+                set: { scrubValue = $0 }
+            ), in: 0...max(vm.duration, 1)) { editing in
+                scrubbing = editing
+                if !editing { vm.seek(to: scrubValue) }
+            }
+            Text(format(vm.duration)).font(.caption.monospacedDigit())
+            Menu("\(vm.rate, specifier: "%.2g")x") {
+                ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
+                    Button("\(r, specifier: "%.2g")x") { vm.setRate(r) }
+                }
+            }.font(.caption)
+            Button { showFullscreen = true } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+            }
+        }
+    }
+
+    // MARK: - 字幕快速菜单（播放时切换）
+
+    private var captionQuickMenu: some View {
+        Menu {
+            Toggle("字幕开关", isOn: $captionsOn)
+            Picker("显示模式", selection: $displayModeRaw) {
+                ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
+            }
+            Picker("字幕位置", selection: $positionRaw) {
+                ForEach(CaptionPosition.allCases) { Text($0.rawValue).tag($0.rawValue) }
+            }
+            Picker("识别语言", selection: $languageRaw) {
+                ForEach(CaptionLanguage.allCases) { Text($0.rawValue).tag($0.rawValue) }
+            }
+            Button { showSettings = true } label: { Label("更多字幕设置", systemImage: "gearshape") }
+        } label: {
+            Image(systemName: captionsOn ? "captions.bubble.fill" : "captions.bubble")
+        }
+    }
+
+    // MARK: - 模型状态卡片
+
+    private var modelCard: some View {
+        Group {
+            switch captions.modelState {
+            case .ready:
+                EmptyView()
+            case .idle:
+                HStack {
+                    Label("模型未下载", systemImage: "arrow.down.circle").font(.footnote)
+                    Spacer()
+                    Button("下载") { retryModel(force: true) }.font(.footnote)
+                }
+            case .downloading(let fraction, let done, let total):
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: fraction)
+                    Text(total > 0
+                         ? "下载模型 \(Int(fraction * 100))%（\(mb(done))/\(mb(total)) MB）"
+                         : "正在连接下载服务器…")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            case .loading:
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在加载模型…").font(.footnote).foregroundStyle(.secondary)
+                }
+            case .failed(let message, let detail):
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(message).font(.footnote).foregroundStyle(.red).lineLimit(2)
+                        Spacer()
+                        Button("重试") { retryModel(force: true) }
+                            .buttonStyle(.borderedProminent).font(.footnote)
+                    }
+                    DisclosureGroup("错误详情") {
+                        Text(detail).font(.caption2).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }.font(.footnote)
+                }
+            }
+        }
+        .padding(captions.isReady ? 0 : 10)
+        .background(captions.isReady ? Color.clear : Color.secondary.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: - 历史记录
+
+    @ViewBuilder
+    private var historyList: some View {
+        if history.isEmpty {
+            VStack(spacing: 6) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.title2).foregroundStyle(.secondary)
+                Text("暂无播放记录，粘贴直链开始播放")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List {
+                Section("历史记录") {
+                    ForEach(history, id: \.self) { item in
+                        Button {
+                            urlText = item; play(item)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "play.circle").foregroundStyle(.secondary)
+                                Text(item).lineLimit(1).font(.footnote)
+                            }
+                        }
+                    }
+                    .onDelete { idx in
+                        history.remove(atOffsets: idx)
+                        UserDefaults.standard.set(history, forKey: "urlHistory")
+                    }
+                }
+            }
+            .listStyle(.plain)
+        }
+    }
+
+    // MARK: - 设置
+
     private var settings: some View {
         NavigationStack {
             Form {
                 Section("字幕") {
-                    Toggle("显示字幕", isOn: $captionsOn)
-                    HStack { Text("字号"); Slider(value: $fontSize, in: 14...34, step: 1)
-                        Text("\(Int(fontSize))").monospacedDigit() }
+                    Toggle("字幕开关（识别与显示）", isOn: $captionsOn)
+                    Picker("显示模式", selection: $displayModeRaw) {
+                        ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    }
                     Picker("识别语言", selection: $languageRaw) {
                         ForEach(CaptionLanguage.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
-                    Picker("字幕显示", selection: $displayModeRaw) {
-                        ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    Picker("字幕位置", selection: $positionRaw) {
+                        ForEach(CaptionPosition.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
+                    HStack { Text("字号"); Slider(value: $fontSize, in: 14...34, step: 1)
+                        Text("\(Int(fontSize))").monospacedDigit() }
+                    HStack { Text("背景透明度")
+                        Slider(value: $captionOpacity, in: 0...1, step: 0.05)
+                        Text("\(Int(captionOpacity * 100))%").monospacedDigit() }
+                    HStack { Text("字幕延迟")
+                        Slider(value: $captionDelay, in: -2...2, step: 0.25)
+                        Text(String(format: "%+.2gs", captionDelay)).monospacedDigit() }
                 }
                 Section("模型（切换后重新下载/加载）") {
                     Picker("Whisper 模型", selection: $modelRaw) {
@@ -156,51 +328,16 @@ struct ContentView: View {
                     Picker("下载源", selection: $endpointRaw) {
                         ForEach(DownloadEndpoint.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
-                    modelStatusView
+                    modelCard
                 }
             }
             .navigationTitle("设置")
-            .toolbar { Button("完成") { showSettings = false; applySettings()
-                retryModel() } }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("完成") { showSettings = false; applySettings(); retryModel() } }
         }
     }
 
-    @ViewBuilder
-    private var modelStatusView: some View {
-        switch captions.modelState {
-        case .idle:
-            HStack {
-                Text("模型未下载").font(.footnote).foregroundStyle(.secondary)
-                Spacer()
-                Button("下载模型") { retryModel(force: true) }.font(.footnote)
-            }
-        case .downloading(let fraction, let done, let total):
-            VStack(alignment: .leading, spacing: 4) {
-                ProgressView(value: fraction)
-                Text(total > 0
-                     ? "正在下载模型 \(Int(fraction * 100))%（\(mb(done))/\(mb(total)) MB）"
-                     : "正在连接下载服务器…")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-        case .loading:
-            HStack(spacing: 8) {
-                ProgressView()
-                Text("正在加载模型…").font(.footnote).foregroundStyle(.secondary)
-            }
-        case .ready:
-            Text("模型就绪").font(.footnote).foregroundStyle(.secondary)
-        case .failed(let message, let detail):
-            VStack(alignment: .leading, spacing: 6) {
-                Text(message).font(.footnote).foregroundStyle(.red)
-                Button("重试下载") { retryModel(force: true) }
-                    .buttonStyle(.borderedProminent).font(.footnote)
-                DisclosureGroup("错误详情") {
-                    Text(detail).font(.caption2).foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }.font(.footnote)
-            }
-        }
-    }
+    // MARK: - 逻辑
 
     private func mb(_ bytes: Int64) -> String {
         String(format: "%.0f", Double(bytes) / 1_000_000)
@@ -215,6 +352,7 @@ struct ContentView: View {
     private func applySettings() {
         captions.language = CaptionLanguage(rawValue: languageRaw) ?? .japanese
         captions.enabled = captionsOn
+        captions.displayDelay = captionDelay
     }
 
     private func play(_ raw: String) {
