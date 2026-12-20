@@ -11,6 +11,7 @@ struct ContentView: View {
     @AppStorage("displayMode") private var displayModeRaw = CaptionDisplayMode.bilingual.rawValue
     @AppStorage("captionsOn") private var captionsOn = true
     @AppStorage("fontSize") private var fontSize = 20.0
+    @AppStorage("downloadEndpoint") private var endpointRaw = DownloadEndpoint.mirror.rawValue
     @State private var showSettings = false
     @State private var scrubbing = false
     @State private var scrubValue = 0.0
@@ -83,7 +84,7 @@ struct ContentView: View {
                 if let error = vm.errorMessage {
                     Text(error).foregroundStyle(.red).font(.footnote)
                 }
-                Text(captions.status).font(.footnote).foregroundStyle(.secondary)
+                modelStatusView
 
                 if !history.isEmpty {
                     List {
@@ -129,7 +130,7 @@ struct ContentView: View {
             .onAppear {
                 vm.captions = captions
                 applySettings()
-                Task { await captions.loadModel(WhisperModel(rawValue: modelRaw) ?? .small) }
+                retryModel()
             }
         }
     }
@@ -152,13 +153,63 @@ struct ContentView: View {
                     Picker("Whisper 模型", selection: $modelRaw) {
                         ForEach(WhisperModel.allCases) { Text($0.label).tag($0.rawValue) }
                     }
-                    Text(captions.status).font(.footnote).foregroundStyle(.secondary)
+                    Picker("下载源", selection: $endpointRaw) {
+                        ForEach(DownloadEndpoint.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    }
+                    modelStatusView
                 }
             }
             .navigationTitle("设置")
             .toolbar { Button("完成") { showSettings = false; applySettings()
-                Task { await captions.loadModel(WhisperModel(rawValue: modelRaw) ?? .small) } } }
+                retryModel() } }
         }
+    }
+
+    @ViewBuilder
+    private var modelStatusView: some View {
+        switch captions.modelState {
+        case .idle:
+            HStack {
+                Text("模型未下载").font(.footnote).foregroundStyle(.secondary)
+                Spacer()
+                Button("下载模型") { retryModel(force: true) }.font(.footnote)
+            }
+        case .downloading(let fraction, let done, let total):
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: fraction)
+                Text(total > 0
+                     ? "正在下载模型 \(Int(fraction * 100))%（\(mb(done))/\(mb(total)) MB）"
+                     : "正在连接下载服务器…")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        case .loading:
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("正在加载模型…").font(.footnote).foregroundStyle(.secondary)
+            }
+        case .ready:
+            Text("模型就绪").font(.footnote).foregroundStyle(.secondary)
+        case .failed(let message, let detail):
+            VStack(alignment: .leading, spacing: 6) {
+                Text(message).font(.footnote).foregroundStyle(.red)
+                Button("重试下载") { retryModel(force: true) }
+                    .buttonStyle(.borderedProminent).font(.footnote)
+                DisclosureGroup("错误详情") {
+                    Text(detail).font(.caption2).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }.font(.footnote)
+            }
+        }
+    }
+
+    private func mb(_ bytes: Int64) -> String {
+        String(format: "%.0f", Double(bytes) / 1_000_000)
+    }
+
+    private func retryModel(force: Bool = false) {
+        let model = WhisperModel(rawValue: modelRaw) ?? .small
+        let endpoint = DownloadEndpoint(rawValue: endpointRaw) ?? .mirror
+        Task { await captions.loadModel(model, endpoint: endpoint, force: force) }
     }
 
     private func applySettings() {

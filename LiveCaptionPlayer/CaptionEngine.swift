@@ -41,11 +41,40 @@ enum WhisperModel: String, CaseIterable, Identifiable {
     }
 }
 
+enum DownloadEndpoint: String, CaseIterable, Identifiable {
+    case mirror = "镜像（hf-mirror，推荐）"
+    case official = "官方（huggingface.co）"
+    var id: String { rawValue }
+    var url: String {
+        switch self {
+        case .mirror: return "https://hf-mirror.com"
+        case .official: return "https://huggingface.co"
+        }
+    }
+}
+
+enum ModelState: Equatable {
+    case idle
+    case downloading(fraction: Double, downloaded: Int64, total: Int64)
+    case loading
+    case ready
+    case failed(message: String, detail: String)
+}
+
 @MainActor
 final class CaptionEngine: ObservableObject {
     @Published var lines: [CaptionLine] = []
-    @Published var status: String = "模型未加载"
-    @Published var isReady = false
+    @Published var modelState: ModelState = .idle
+    var isReady: Bool { modelState == .ready }
+    var status: String {
+        switch modelState {
+        case .idle: return "模型未下载"
+        case .downloading(let f, _, _): return "正在下载模型 \(Int(f * 100))%…"
+        case .loading: return "正在加载模型…"
+        case .ready: return "模型就绪"
+        case .failed(let m, _): return m
+        }
+    }
 
     private var whisper: WhisperKit?
     private var loadedModel: WhisperModel?
@@ -59,19 +88,55 @@ final class CaptionEngine: ObservableObject {
     private var windowSamples: Int { sampleRate * 4 }      // 4 秒窗口
     private var overlapSamples: Int { sampleRate * 4 / 5 } // 0.8 秒重叠
 
-    func loadModel(_ model: WhisperModel) async {
-        guard loadedModel != model || whisper == nil else { return }
-        status = "正在下载/加载模型 \(model.rawValue)…（首次需联网）"
-        isReady = false
+    func loadModel(_ model: WhisperModel, endpoint: DownloadEndpoint = .mirror, force: Bool = false) async {
+        if case .downloading = modelState { return }
+        if modelState == .loading { return }
+        guard force || loadedModel != model || whisper == nil else { return }
+        modelState = .downloading(fraction: 0, downloaded: 0, total: 0)
         do {
-            whisper = try await WhisperKit(WhisperKitConfig(model: model.rawValue))
+            let folder = try await WhisperKit.download(
+                variant: model.rawValue,
+                endpoint: endpoint.url
+            ) { [weak self] progress in
+                let fraction = progress.fractionCompleted
+                let done = progress.completedUnitCount
+                let total = progress.totalUnitCount
+                Task { @MainActor in
+                    guard let self, case .downloading = self.modelState else { return }
+                    self.modelState = .downloading(fraction: fraction, downloaded: done, total: total)
+                }
+            }
+            modelState = .loading
+            whisper = try await WhisperKit(WhisperKitConfig(
+                model: model.rawValue,
+                modelEndpoint: endpoint.url,
+                modelFolder: folder.path,
+                download: false
+            ))
             loadedModel = model
-            isReady = true
-            status = "模型就绪"
+            modelState = .ready
             startWorkerIfNeeded()
         } catch {
-            status = "模型加载失败：\(error.localizedDescription)"
+            whisper = nil
+            loadedModel = nil
+            modelState = .failed(message: Self.friendlyMessage(for: error),
+                                  detail: String(describing: error))
         }
+    }
+
+    private static func friendlyMessage(for error: Error) -> String {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorTimedOut: return "下载超时，请检查网络后重试（可切换下载源）"
+            case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost:
+                return "网络已断开，请联网后重试"
+            case NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost:
+                return "连不上下载服务器，可切换下载源后重试"
+            default: break
+            }
+        }
+        return "模型下载/加载失败，请重试"
     }
 
     /// 由音频 tap 线程调用
