@@ -39,6 +39,12 @@ struct ContentView: View {
         CaptionPosition(rawValue: positionRaw) ?? .bottom
     }
 
+    private var appVersion: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "v\(short) (\(build))"
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -450,6 +456,13 @@ struct ContentView: View {
                     Toggle("调试模式（日志+参考字幕对照）", isOn: $debugMode)
                     Text("开启后主页下方显示识别日志（时间戳/原文/译文/耗时），可一键复制或分享；可加载 SRT 参考字幕按播放时间对照。")
                         .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section {
+                    HStack {
+                        Text("版本")
+                        Spacer()
+                        Text(appVersion).foregroundStyle(.secondary).monospacedDigit()
+                    }
                 }
             }
             .navigationTitle("设置")

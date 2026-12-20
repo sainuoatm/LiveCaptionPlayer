@@ -18,6 +18,8 @@ targets:
       path: LiveCaptionPlayer/Info.plist
       properties:
         CFBundleDisplayName: 实时字幕播放器
+        CFBundleShortVersionString: "0.1.2"
+        CFBundleVersion: "3"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
