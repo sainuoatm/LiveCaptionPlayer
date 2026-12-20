@@ -53,12 +53,15 @@ enum WhisperModel: String, CaseIterable, Identifiable {
     case tiny = "openai_whisper-tiny"
     case base = "openai_whisper-base"
     case small = "openai_whisper-small"
+    /// large-v3-turbo 量化版（官方仓库最小的 turbo 变体，约 646MB）
+    case largeV3Turbo = "openai_whisper-large-v3-v20240930_turbo_632MB"
     var id: String { rawValue }
     var label: String {
         switch self {
         case .tiny: return "tiny（最快，约75MB）"
         case .base: return "base（均衡，约145MB）"
-        case .small: return "small（中文较好，约465MB）"
+        case .small: return "small（默认，约465MB）"
+        case .largeV3Turbo: return "large-v3-turbo（更准更耗电，约650MB）"
         }
     }
 }
