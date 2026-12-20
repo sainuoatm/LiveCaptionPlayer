@@ -32,12 +32,12 @@ final class AudioTap {
                 me.handle(bufferList: bufferListInOut, frames: Int(numberFramesOut.pointee))
             }
         )
-        var tap: MTAudioProcessingTap?
+        var tap: Unmanaged<MTAudioProcessingTap>?
         let status = MTAudioProcessingTapCreate(
             kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
         guard status == noErr, let tap else { return }
         let params = AVMutableAudioMixInputParameters(track: track)
-        params.audioTapProcessor = tap
+        params.audioTapProcessor = tap.takeUnretainedValue()
         let mix = AVMutableAudioMix()
         mix.inputParameters = [params]
         item.audioMix = mix
