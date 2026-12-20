@@ -20,6 +20,28 @@ struct CaptionLine: Identifiable, Equatable {
     let id = UUID()
     var original: String
     var translated: String?
+    /// 该句语音在视频中的近似时间（秒）
+    var videoTime: Double = 0
+    /// 识别推理耗时（秒）
+    var inferSeconds: Double = 0
+    /// 显示时刻，用于停留超时淡出
+    var shownAt: Date = Date()
+}
+
+/// 调试日志一条
+struct DebugEntry: Identifiable, Equatable {
+    let id: UUID
+    var videoTime: Double
+    var original: String
+    var translated: String?
+    var inferSeconds: Double
+
+    var text: String {
+        let t = Int(videoTime)
+        let stamp = String(format: "%02d:%02d.%d", t / 60, t % 60,
+                           Int((videoTime - Double(t)) * 10))
+        return "[\(stamp)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s"
+    }
 }
 
 enum CaptionDisplayMode: String, CaseIterable, Identifiable {
@@ -64,6 +86,7 @@ enum ModelState: Equatable {
 @MainActor
 final class CaptionEngine: ObservableObject {
     @Published var lines: [CaptionLine] = []
+    @Published var debugLog: [DebugEntry] = []
     @Published var modelState: ModelState = .idle
     var isReady: Bool { modelState == .ready }
     var status: String {
@@ -84,6 +107,12 @@ final class CaptionEngine: ObservableObject {
     var language: CaptionLanguage = .japanese
     var enabled = true
     var displayDelay: Double = 0
+    /// 同时保留显示的句数（默认 1，新句替换旧句）
+    var keepCount = 1
+    /// 无新句时字幕停留秒数，超时淡出
+    var holdSeconds: Double = 4
+    /// 当前播放时间提供者（秒），用于日志时间戳
+    var videoTimeProvider: () -> Double = { 0 }
     private var pending: [(line: CaptionLine, release: Date)] = []
 
     private let sampleRate = 16000
@@ -161,10 +190,29 @@ final class CaptionEngine: ObservableObject {
     private func flushPending() {
         let now = Date()
         while let first = pending.first, first.release <= now {
-            lines.append(first.line)
+            var line = first.line
+            line.shownAt = now
+            lines.append(line)
             pending.removeFirst()
         }
-        if lines.count > 2 { lines.removeFirst(lines.count - 2) }
+        let keep = max(keepCount, 1)
+        if lines.count > keep { lines.removeFirst(lines.count - keep) }
+        // 无新句超过停留时长则淡出消失
+        lines.removeAll { now.timeIntervalSince($0.shownAt) > holdSeconds }
+    }
+
+    /// 翻译完成后回填日志
+    func noteTranslation(lineId: UUID, translated: String) {
+        if let idx = debugLog.firstIndex(where: { $0.id == lineId }) {
+            debugLog[idx].translated = translated
+        }
+    }
+
+    func clearDebugLog() { debugLog = [] }
+
+    var debugLogText: String {
+        (["# LiveCaptionPlayer 调试日志（时间戳为语音在视频中的近似位置）"]
+            + debugLog.map(\.text)).joined(separator: "\n")
     }
 
     private func startWorkerIfNeeded() {
@@ -196,13 +244,22 @@ final class CaptionEngine: ObservableObject {
             language: language.code,
             detectLanguage: language == .auto
         )
+        // chunk 是已播放音频，语音位置近似为当前播放时间减窗口长度
+        let speechTime = max(videoTimeProvider() - Double(windowSamples) / Double(sampleRate), 0)
+        let start = Date()
         guard let results = try? await whisper.transcribe(audioArray: chunk, decodeOptions: options) else { return }
+        let infer = Date().timeIntervalSince(start)
         let text = results.map(\.text).joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return }
         if lines.last?.original != text, pending.last?.line.original != text {
-            pending.append((CaptionLine(original: text, translated: nil),
-                            Date().addingTimeInterval(max(displayDelay, 0))))
+            let line = CaptionLine(original: text, translated: nil,
+                                   videoTime: speechTime, inferSeconds: infer)
+            pending.append((line, Date().addingTimeInterval(max(displayDelay, 0))))
+            debugLog.append(DebugEntry(id: line.id, videoTime: speechTime,
+                                       original: text, translated: nil,
+                                       inferSeconds: infer))
+            if debugLog.count > 500 { debugLog.removeFirst(debugLog.count - 500) }
         }
         flushPending()
     }

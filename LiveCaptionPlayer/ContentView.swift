@@ -10,6 +10,7 @@ enum CaptionPosition: String, CaseIterable, Identifiable {
 struct ContentView: View {
     @StateObject private var vm = PlayerViewModel()
     @StateObject private var captions = CaptionEngine()
+    @StateObject private var reference = ReferenceSubtitles()
     @State private var urlText = ""
     @State private var history: [String] = UserDefaults.standard.stringArray(forKey: "urlHistory") ?? []
     @AppStorage("model") private var modelRaw = WhisperModel.small.rawValue
@@ -21,6 +22,11 @@ struct ContentView: View {
     @AppStorage("captionPosition") private var positionRaw = CaptionPosition.bottom.rawValue
     @AppStorage("captionDelay") private var captionDelay = 0.0
     @AppStorage("downloadEndpoint") private var endpointRaw = DownloadEndpoint.mirror.rawValue
+    @AppStorage("keepCount") private var keepCount = 1
+    @AppStorage("debugMode") private var debugMode = false
+    @State private var refOriginalURL = ReferenceSubtitles.artplayerOriginalURL
+    @State private var refTranslatedURL = ReferenceSubtitles.artplayerTranslatedURL
+    @State private var copiedLog = false
     @State private var showSettings = false
     @State private var showFullscreen = false
     @State private var scrubbing = false
@@ -66,6 +72,8 @@ struct ContentView: View {
                 modelCard
                     .padding(.horizontal, 12).padding(.top, 8)
 
+                if debugMode { debugPanel }
+
                 historyList
             }
             .navigationTitle("实时字幕")
@@ -79,17 +87,31 @@ struct ContentView: View {
             .onChange(of: captionsOn) { _, _ in applySettings() }
             .onChange(of: languageRaw) { _, _ in applySettings() }
             .onChange(of: captionDelay) { _, _ in applySettings() }
+            .onChange(of: keepCount) { _, _ in applySettings() }
             .translationTask(
                 source: Locale.Language(identifier: "ja"),
                 target: Locale.Language(identifier: "zh-Hans")
             ) { session in
                 try? await session.prepareTranslation()
                 while !Task.isCancelled {
-                    let pending = captions.lines.filter { $0.translated == nil }
+                    // 显示中的句子 + 日志里还没译的（已被新句替换的也要补译进日志）
+                    var seen = Set<UUID>()
+                    var pending: [(id: UUID, original: String)] = []
+                    for line in captions.lines where line.translated == nil {
+                        if seen.insert(line.id).inserted { pending.append((line.id, line.original)) }
+                    }
+                    for entry in captions.debugLog where entry.translated == nil {
+                        if seen.insert(entry.id).inserted { pending.append((entry.id, entry.original)) }
+                    }
                     for line in pending {
-                        if let response = try? await session.translate(line.original),
-                           let idx = captions.lines.firstIndex(where: { $0.id == line.id }) {
-                            captions.lines[idx].translated = response.targetText
+                        if let response = try? await session.translate(line.original) {
+                            if let idx = captions.lines.firstIndex(where: { $0.id == line.id }) {
+                                captions.lines[idx].translated = response.targetText
+                                // 译文刚到，延长停留避免立刻淡出
+                                captions.lines[idx].shownAt = Date()
+                            }
+                            captions.noteTranslation(lineId: line.id,
+                                                     translated: response.targetText)
                         }
                     }
                     try? await Task.sleep(nanoseconds: 300_000_000)
@@ -99,6 +121,7 @@ struct ContentView: View {
             .fullScreenCover(isPresented: $showFullscreen) { fullscreenView }
             .onAppear {
                 vm.captions = captions
+                captions.videoTimeProvider = { [weak vm] in vm?.currentTime ?? 0 }
                 applySettings()
                 retryModel()
             }
@@ -130,8 +153,11 @@ struct ContentView: View {
                         .padding(.horizontal, 10).padding(.vertical, 3)
                         .background(Color.black.opacity(captionOpacity))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .transition(.opacity)
                     }
                 }
+                .animation(.easeInOut(duration: 0.25),
+                           value: captions.lines.map(\.id))
                 .padding(position == .bottom ? .bottom : .top, fullscreen ? 56 : 10)
                 .padding(.horizontal, 8)
             }
@@ -261,6 +287,92 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
+    // MARK: - 调试面板
+
+    private var debugPanel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("调试", systemImage: "ladybug").font(.footnote.bold())
+                Spacer()
+                Button(copiedLog ? "已复制" : "复制日志") {
+                    UIPasteboard.general.string = captions.debugLogText
+                    copiedLog = true
+                }.font(.footnote)
+                ShareLink(item: captions.debugLogText) {
+                    Label("分享", systemImage: "square.and.arrow.up").font(.footnote)
+                }
+                Button("清空") { captions.clearDebugLog(); copiedLog = false }
+                    .font(.footnote)
+            }
+
+            // 参考字幕对照（按当前播放时间）
+            if reference.isLoaded {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("参考字幕 @\(format(vm.currentTime))")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text(reference.currentOriginal(at: vm.currentTime) ?? "（无）")
+                        .font(.footnote)
+                    Text(reference.currentTranslated(at: vm.currentTime) ?? "（无）")
+                        .font(.footnote.bold())
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.blue.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            HStack(spacing: 6) {
+                TextField("原文 SRT 链接", text: $refOriginalURL)
+                    .textFieldStyle(.roundedBorder).font(.caption2)
+                    .autocapitalization(.none).autocorrectionDisabled()
+                TextField("译文 SRT 链接", text: $refTranslatedURL)
+                    .textFieldStyle(.roundedBorder).font(.caption2)
+                    .autocapitalization(.none).autocorrectionDisabled()
+            }
+            HStack(spacing: 8) {
+                Button(reference.isLoading ? "加载中…" : "加载参考字幕") {
+                    Task { await reference.load(originalURL: refOriginalURL,
+                                                translatedURL: refTranslatedURL) }
+                }.font(.footnote).disabled(reference.isLoading)
+                Button("artplayer 示例字幕") {
+                    refOriginalURL = ReferenceSubtitles.artplayerOriginalURL
+                    refTranslatedURL = ReferenceSubtitles.artplayerTranslatedURL
+                    Task { await reference.loadArtplayerSample() }
+                }.font(.footnote)
+                Text(reference.status).font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(captions.debugLog) { entry in
+                            Text(entry.text)
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(entry.id)
+                        }
+                        if captions.debugLog.isEmpty {
+                            Text("暂无日志，播放后识别结果会记录在这里")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(height: 150)
+                .onChange(of: captions.debugLog.count) { _, _ in
+                    if let last = captions.debugLog.last {
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12).padding(.top, 8)
+    }
+
     // MARK: - 历史记录
 
     @ViewBuilder
@@ -312,6 +424,10 @@ struct ContentView: View {
                     Picker("字幕位置", selection: $positionRaw) {
                         ForEach(CaptionPosition.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
+                    Picker("保留句数", selection: $keepCount) {
+                        Text("1 句（新句替换旧句）").tag(1)
+                        Text("2 句").tag(2)
+                    }
                     HStack { Text("字号"); Slider(value: $fontSize, in: 14...34, step: 1)
                         Text("\(Int(fontSize))").monospacedDigit() }
                     HStack { Text("背景透明度")
@@ -329,6 +445,11 @@ struct ContentView: View {
                         ForEach(DownloadEndpoint.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
                     modelCard
+                }
+                Section("调试") {
+                    Toggle("调试模式（日志+参考字幕对照）", isOn: $debugMode)
+                    Text("开启后主页下方显示识别日志（时间戳/原文/译文/耗时），可一键复制或分享；可加载 SRT 参考字幕按播放时间对照。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("设置")
@@ -353,12 +474,17 @@ struct ContentView: View {
         captions.language = CaptionLanguage(rawValue: languageRaw) ?? .japanese
         captions.enabled = captionsOn
         captions.displayDelay = captionDelay
+        captions.keepCount = keepCount
     }
 
     private func play(_ raw: String) {
         let url = raw.trimmingCharacters(in: .whitespaces)
         guard !url.isEmpty else { return }
         vm.load(urlString: url)
+        // 播放 artplayer 示例时自动加载官方参考字幕（调试对照）
+        if url == ReferenceSubtitles.artplayerVideoURL, !reference.isLoaded {
+            Task { await reference.loadArtplayerSample() }
+        }
         history.removeAll { $0 == url }
         history.insert(url, at: 0)
         history = Array(history.prefix(20))
