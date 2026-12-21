@@ -862,7 +862,7 @@ final class CaptionEngine: ObservableObject {
         "modelFolder.\(model.rawValue)"
     }
 
-    private static func requiredComponents(for model: WhisperModel) -> [String] {
+    private nonisolated static func requiredComponents(for model: WhisperModel) -> [String] {
         switch model {
         case .qwen3:
             return ["conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx",
