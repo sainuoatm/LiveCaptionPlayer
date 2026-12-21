@@ -68,6 +68,10 @@ struct ContentView: View {
                 .tabItem { Label("浏览器", systemImage: "safari.fill") }
                 .tag(1)
         }
+        .onChange(of: selectedTab) { _, tab in
+            // 切到播放器时挂起浏览器媒体活动，避免后台占用拖慢识别
+            browser.webView.setAllMediaPlaybackSuspended(tab == 0)
+        }
     }
 
     private var playerTab: some View {
@@ -148,7 +152,7 @@ struct ContentView: View {
                                                      translated: response.targetText)
                         }
                     }
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    try? await Task.sleep(nanoseconds: 100_000_000)
                 }
             }
             .sheet(isPresented: $showSettings) { settings }

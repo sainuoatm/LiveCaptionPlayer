@@ -35,12 +35,15 @@ struct DebugEntry: Identifiable, Equatable {
     var original: String
     var translated: String?
     var inferSeconds: Double
+    /// 语音窗口结束到字幕上屏的延迟（毫秒），上屏后回填
+    var displayLatencyMs: Int?
 
     var text: String {
         let t = Int(videoTime)
         let stamp = String(format: "%02d:%02d.%d", t / 60, t % 60,
                            Int((videoTime - Double(t)) * 10))
-        return "[\(stamp)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s"
+        let latency = displayLatencyMs.map { " | 上屏延迟\($0)ms" } ?? ""
+        return "[\(stamp)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s\(latency)"
     }
 }
 
@@ -118,11 +121,11 @@ final class CaptionEngine: ObservableObject {
     var holdSeconds: Double = 4
     /// 当前播放时间提供者（秒），用于日志时间戳
     var videoTimeProvider: () -> Double = { 0 }
-    private var pending: [(line: CaptionLine, release: Date)] = []
+    private var pending: [(line: CaptionLine, release: Date, chunkEndWall: Date)] = []
 
     private let sampleRate = 16000
-    private var windowSamples: Int { sampleRate * 4 }      // 4 秒窗口
-    private var overlapSamples: Int { sampleRate * 4 / 5 } // 0.8 秒重叠
+    private var windowSamples: Int { sampleRate * 3 }      // 3 秒窗口（v0.1.4 缩小降延迟）
+    private var overlapSamples: Int { sampleRate }          // 1 秒重叠，每 2 秒步进推理
 
     func loadModel(_ model: WhisperModel, endpoint: DownloadEndpoint = .mirror, force: Bool = false) async {
         if case .downloading = modelState { return }
@@ -198,6 +201,10 @@ final class CaptionEngine: ObservableObject {
             var line = first.line
             line.shownAt = now
             lines.append(line)
+            if let idx = debugLog.firstIndex(where: { $0.id == line.id }) {
+                debugLog[idx].displayLatencyMs =
+                    max(Int(now.timeIntervalSince(first.chunkEndWall) * 1000), 0)
+            }
             pending.removeFirst()
         }
         let keep = max(keepCount, 1)
@@ -221,8 +228,15 @@ final class CaptionEngine: ObservableObject {
     }
 
     /// 去掉纯音乐段常见幻听：括号标注（音楽/エンディング/BGM 等）、重复短语
+    /// 剥离 Whisper 特殊标记 <|...|>（双保险，options 已 skipSpecialTokens）
+    static func stripSpecialTokens(_ raw: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "<\\|[^|>]*\\|>") else { return raw }
+        let range = NSRange(raw.startIndex..., in: raw)
+        return regex.stringByReplacingMatches(in: raw, range: range, withTemplate: "")
+    }
+
     static func stripHallucination(_ raw: String) -> String {
-        var text = raw
+        var text = stripSpecialTokens(raw)
         // 括号标注整体移除，如 (音楽)（エンディング）[Music]【拍手】
         let bracketPattern = "[\\(\\（\\[【][^\\)\\）\\]】]{0,20}[\\)\\）\\]】]"
         if let regex = try? NSRegularExpression(pattern: bracketPattern) {
@@ -254,7 +268,7 @@ final class CaptionEngine: ObservableObject {
                 guard let self else { return }
                 self.flushPending()
                 await self.processOnce()
-                try? await Task.sleep(nanoseconds: 300_000_000)
+                try? await Task.sleep(nanoseconds: 100_000_000)
             }
         }
     }
@@ -265,6 +279,9 @@ final class CaptionEngine: ObservableObject {
         guard buffer.count >= windowSamples else { lock.unlock(); return }
         let chunk = Array(buffer.prefix(windowSamples))
         buffer.removeFirst(windowSamples - overlapSamples)
+        // 窗口音频结束的墙钟时刻近似：当前时刻减去窗口之后已缓冲的音频时长
+        let extraSeconds = Double(max(buffer.count - overlapSamples, 0)) / Double(sampleRate)
+        let chunkEndWall = Date().addingTimeInterval(-extraSeconds)
         lock.unlock()
 
         // 简单能量 VAD：太安静跳过，避免幻听字幕
@@ -274,14 +291,14 @@ final class CaptionEngine: ObservableObject {
         var options = DecodingOptions(
             task: .transcribe,
             language: language.code,
-            detectLanguage: language == .auto
+            temperatureFallbackCount: 0,
+            detectLanguage: language == .auto,
+            skipSpecialTokens: true,
+            withoutTimestamps: true
         )
-        if hallucinationFilter {
-            // 比默认（0.6 / -1.0）更严：音乐段更容易被判为无语音
-            options.noSpeechThreshold = 0.5
-            options.logProbThreshold = -0.7
-            options.compressionRatioThreshold = 2.2
-        }
+        // 注意：不要收紧 noSpeech/logProb/compression 阈值——会触发
+        // temperature fallback 多轮重试解码，字幕明显变慢（v0.1.3 教训）。
+        // 幻听过滤改在下方按 segment 字段后处理，不影响解码轮次。
         // chunk 是已播放音频，语音位置近似为当前播放时间减窗口长度
         let speechTime = max(videoTimeProvider() - Double(windowSamples) / Double(sampleRate), 0)
         let start = Date()
@@ -299,14 +316,15 @@ final class CaptionEngine: ObservableObject {
                 : segments.map(\.text).joined()
             text = Self.stripHallucination(text)
         } else {
-            text = results.map(\.text).joined()
+            text = Self.stripSpecialTokens(results.map(\.text).joined())
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return }
-        if lines.last?.original != text, pending.last?.line.original != text {
+        let lastText = pending.last?.line.original ?? lines.last?.original
+        if lastText != text, !(lastText?.contains(text) ?? false) {
             let line = CaptionLine(original: text, translated: nil,
                                    videoTime: speechTime, inferSeconds: infer)
-            pending.append((line, Date().addingTimeInterval(max(displayDelay, 0))))
+            pending.append((line, Date().addingTimeInterval(max(displayDelay, 0)), chunkEndWall))
             debugLog.append(DebugEntry(id: line.id, videoTime: speechTime,
                                        original: text, translated: nil,
                                        inferSeconds: infer))
