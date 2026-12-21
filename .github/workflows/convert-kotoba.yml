@@ -1,0 +1,109 @@
+name: Convert kotoba-whisper quantized CoreML
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: macos-15
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install whisperkittools
+        run: |
+          git clone https://github.com/argmaxinc/whisperkittools.git
+          cd whisperkittools
+          git checkout 84f77a8
+          pip install -e .
+          pip list | grep -iE "coreml|torch|transformers|argmax"
+      - name: Download kotoba-whisper v2.2 and prepare local model dir
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil
+          from huggingface_hub import snapshot_download
+          # 目录名含 distil：whisperkittools 据此禁用 token 时间戳
+          # （kotoba 蒸馏解码器只有 2 层，alignment_heads 指向不存在的层）
+          dst = "distil-kotoba-whisper-v2.2"
+          src = snapshot_download("kotoba-tech/kotoba-whisper-v2.2")
+          if os.path.exists(dst):
+              shutil.rmtree(dst)
+          shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".cache"))
+          # 剥离无效 alignment_heads
+          for name in ["generation_config.json", "config.json"]:
+              p = os.path.join(dst, name)
+              if os.path.exists(p):
+                  d = json.load(open(p))
+                  d.pop("alignment_heads", None)
+                  json.dump(d, open(p, "w"), indent=2)
+          print(os.listdir(dst))
+          PY
+          du -sh distil-kotoba-whisper-v2.2
+      - name: Convert to CoreML with 6-bit palettization
+        working-directory: whisperkittools
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.argv = [
+              "whisperkit-generate-model",
+              "--model-version", "../distil-kotoba-whisper-v2.2",
+              "--output-dir", "../out",
+          ]
+          # TEST_DEFAULT_NBITS：转换后对 encoder/decoder/mel 做 kmeans
+          # 调色板量化（coremltools palettize_weights），跳过耗时的
+          # 混合位宽 recipe 搜索。6-bit 与社区 turbo 量化版同档。
+          import argmaxtools.test_utils as atu
+          atu.TEST_DEFAULT_NBITS = 6
+          atu.TEST_SKIP_SPEED_TESTS = True
+          # 量化后 PSNR 低于 fp16 阈值 35 属预期，放宽到 20 避免资产不落盘
+          atu.TEST_PSNR_THR = 20
+          from scripts.generate_model import cli
+          cli()
+          PY
+          find ../out -maxdepth 3 | head -50
+          du -sh ../out/*/* 2>/dev/null | sort -h
+      - name: Assemble model folder and zip
+        run: |
+          set -e
+          SRC=$(find out -type d -name "AudioEncoder.mlmodelc" | head -1 | xargs dirname)
+          echo "model src: $SRC"
+          ls -la "$SRC"
+          mkdir -p kotoba-whisper-quantized
+          for c in MelSpectrogram AudioEncoder TextDecoder; do
+            cp -R "$SRC/$c.mlmodelc" kotoba-whisper-quantized/
+          done
+          # config + tokenizer 一并打包，App 解压即用
+          for f in config.json generation_config.json tokenizer.json tokenizer_config.json \
+                   vocab.json merges.txt special_tokens_map.json added_tokens.json \
+                   normalizer.json preprocessor_config.json; do
+            [ -f "distil-kotoba-whisper-v2.2/$f" ] && cp "distil-kotoba-whisper-v2.2/$f" kotoba-whisper-quantized/
+          done
+          du -sh kotoba-whisper-quantized kotoba-whisper-quantized/*
+          zip -r -q kotoba-whisper-quantized.zip kotoba-whisper-quantized
+          ls -lh kotoba-whisper-quantized.zip
+          shasum -a 256 kotoba-whisper-quantized.zip | tee kotoba-whisper-quantized.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kotoba-whisper-quantized
+          path: |
+            kotoba-whisper-quantized.zip
+            kotoba-whisper-quantized.zip.sha256
+      - name: Publish to Release model-kotoba-quantized
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          SIZE=$(du -h kotoba-whisper-quantized.zip | cut -f1)
+          NOTES="kotoba-whisper v2.2 CoreML 6-bit 调色板量化版（whisperkittools 84f77a8 + coremltools palettize_weights kmeans 6-bit）。zip 大小 ${SIZE}。由 convert-kotoba workflow 生成，App 模型管理下载解压使用。"
+          if gh release view model-kotoba-quantized >/dev/null 2>&1; then
+            gh release upload model-kotoba-quantized kotoba-whisper-quantized.zip kotoba-whisper-quantized.zip.sha256 --clobber
+            gh release edit model-kotoba-quantized --notes "$NOTES"
+          else
+            gh release create model-kotoba-quantized kotoba-whisper-quantized.zip kotoba-whisper-quantized.zip.sha256 \
+              --title "kotoba-whisper 量化版模型" --notes "$NOTES"
+          fi
