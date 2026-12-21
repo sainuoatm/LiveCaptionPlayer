@@ -59,7 +59,7 @@ final class PlayerViewModel: ObservableObject {
 
     func load(urlString: String, headers: [String: String] = [:]) {
         guard let url = URL(string: urlString.trimmingCharacters(in: .whitespaces)),
-              url.scheme == "http" || url.scheme == "https" else {
+              url.scheme == "http" || url.scheme == "https" || url.isFileURL else {
             errorMessage = "URL 无效，请输入 http/https 视频直链"
             return
         }

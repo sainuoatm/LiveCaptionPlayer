@@ -1,6 +1,8 @@
 import SwiftUI
 import Translation
 import UIKit
+import UniformTypeIdentifiers
+import AVFoundation
 
 enum CaptionPosition: String, CaseIterable, Identifiable {
     case bottom = "底部", top = "顶部"
@@ -20,6 +22,9 @@ struct ContentView: View {
     @StateObject private var browser = BrowserViewModel()
     @StateObject private var updateChecker = UpdateChecker()
     @State private var copiedUpdateLink = false
+    @State private var showFileImporter = false
+    @State private var localFiles: [LocalFile] = []
+    @State private var shareItem: ShareItem?
     @State private var selectedTab = 0
     @State private var urlText = ""
     @State private var history: [String] = UserDefaults.standard.stringArray(forKey: "urlHistory") ?? []
@@ -94,6 +99,16 @@ struct ContentView: View {
             BrowserTabView(vm: browser)
                 .tabItem { Label("浏览器", systemImage: "safari.fill") }
                 .tag(1)
+            filesTab
+                .tabItem { Label("文件", systemImage: "folder.fill") }
+                .tag(2)
+        }
+        .sheet(item: $shareItem) { item in ShareSheet(items: [item.url]) }
+        .onChange(of: updateChecker.shareFileURL) { _, url in
+            if let url {
+                shareItem = ShareItem(url: url)
+                updateChecker.shareFileURL = nil
+            }
         }
         .onChange(of: selectedTab) { _, tab in
             // 切到播放器时挂起浏览器媒体活动，避免后台占用拖慢识别
@@ -782,20 +797,168 @@ struct ContentView: View {
     }
 
     private func updateBanner(version: String, url: URL) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "arrow.down.circle.fill").foregroundStyle(.orange)
-            Text("Subly 有新版本 v\(version)").font(.subheadline)
-            Spacer()
-            Link("下载", destination: url).font(.subheadline)
-            Button(copiedUpdateLink ? "已复制" : "复制链接") {
-                UIPasteboard.general.string = url.absoluteString
-                copiedUpdateLink = true
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill").foregroundStyle(.orange)
+                Text("Subly 有新版本 v\(version)").font(.subheadline)
+                Spacer()
+                updateDownloadButton
+                Button(copiedUpdateLink ? "已复制" : "复制链接") {
+                    UIPasteboard.general.string = url.absoluteString
+                    copiedUpdateLink = true
+                }
+                .font(.subheadline)
             }
-            .font(.subheadline)
+            updateDownloadProgress
         }
         .padding(10)
         .background(Color.orange.opacity(0.12),
                     in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// App 内下载 IPA 按钮（横幅与设置共用）：下载中显示百分比，失败可重试，
+    /// 下完自动弹共享表单选 LC/SideStore 安装。
+    @ViewBuilder
+    private var updateDownloadButton: some View {
+        switch updateChecker.downloadState {
+        case .idle:
+            Button("下载更新") { updateChecker.downloadUpdate() }
+                .font(.subheadline).buttonStyle(.borderedProminent)
+        case let .downloading(fraction):
+            Text("下载中 \(Int(fraction * 100))%")
+                .font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
+        case .downloaded:
+            Button("分享安装") { updateChecker.downloadUpdate() }
+                .font(.subheadline).buttonStyle(.borderedProminent)
+        case .failed:
+            Button("重试下载") { updateChecker.downloadUpdate() }
+                .font(.subheadline).buttonStyle(.borderedProminent)
+        }
+    }
+
+    @ViewBuilder
+    private var updateDownloadProgress: some View {
+        switch updateChecker.downloadState {
+        case let .downloading(fraction):
+            ProgressView(value: fraction)
+        case .failed:
+            Text("下载失败，请检查网络后重试").font(.footnote).foregroundStyle(.red)
+        default:
+            EmptyView()
+        }
+    }
+
+
+    // MARK: - 文件管理
+
+    struct LocalFile: Identifiable {
+        let url: URL
+        var id: String { url.path }
+        var name: String { url.lastPathComponent }
+        var size: Int64 {
+            (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        }
+        var isVideo: Bool {
+            ["mp4", "mov", "m4v", "mkv", "avi", "webm", "ts"]
+                .contains(url.pathExtension.lowercased())
+        }
+    }
+
+    private var filesDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Videos", isDirectory: true)
+    }
+    private var updatesDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Updates", isDirectory: true)
+    }
+
+    private func refreshLocalFiles() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
+        var all: [LocalFile] = []
+        for dir in [filesDirectory, updatesDirectory] {
+            let items = (try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
+            all += items.filter { !$0.hasDirectoryPath }.map(LocalFile.init)
+        }
+        localFiles = all.sorted { $0.name < $1.name }
+    }
+
+    private var filesTab: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if localFiles.isEmpty {
+                        Text("暂无文件，点右上角导入本地视频")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(localFiles) { file in
+                        Button {
+                            if file.isVideo {
+                                selectedTab = 0
+                                play(file.url.absoluteString)
+                            } else {
+                                shareItem = ShareItem(url: file.url)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: file.isVideo
+                                      ? "film" : "app.badge")
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(file.name).lineLimit(1)
+                                        .foregroundStyle(.primary)
+                                    FileMetaText(file: file)
+                                }
+                                Spacer()
+                                if !file.isVideo {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                try? FileManager.default.removeItem(at: file.url)
+                                refreshLocalFiles()
+                            } label: { Label("删除", systemImage: "trash") }
+                        }
+                    }
+                } footer: {
+                    let total = localFiles.reduce(Int64(0)) { $0 + $1.size }
+                    Text("共 \(localFiles.count) 个文件，占用 \(byteText(total))。视频点击播放走字幕管线；IPA 点击再次共享给 LC/SideStore 安装。")
+                }
+            }
+            .navigationTitle("文件")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showFileImporter = true } label: {
+                        Image(systemName: "plus")
+                    }
+                }
+            }
+            .onAppear { refreshLocalFiles() }
+            .fileImporter(isPresented: $showFileImporter,
+                          allowedContentTypes: [.movie, .video, .mpeg4Movie,
+                                                .quickTimeMovie, .item],
+                          allowsMultipleSelection: true) { result in
+                if case let .success(urls) = result {
+                    for src in urls {
+                        let scoped = src.startAccessingSecurityScopedResource()
+                        defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+                        let dest = filesDirectory.appendingPathComponent(src.lastPathComponent)
+                        try? FileManager.default.removeItem(at: dest)
+                        try? FileManager.default.copyItem(at: src, to: dest)
+                    }
+                    refreshLocalFiles()
+                }
+            }
+        }
+    }
+
+    private func byteText(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     // MARK: - 设置
@@ -880,13 +1043,17 @@ struct ContentView: View {
                         HStack { ProgressView(); Text("正在检查更新…") }
                     case .upToDate:
                         Text("已是最新版本").foregroundStyle(.secondary)
-                    case let .updateAvailable(version, url):
+                    case let .updateAvailable(version, url, _):
                         Text("有新版本 v\(version)").foregroundStyle(.orange)
-                        Link("打开 Release 下载", destination: url)
-                        Button(copiedUpdateLink ? "已复制链接" : "复制 Release 链接") {
-                            UIPasteboard.general.string = url.absoluteString
-                            copiedUpdateLink = true
+                        HStack {
+                            updateDownloadButton
+                            Spacer()
+                            Button(copiedUpdateLink ? "已复制链接" : "复制 Release 链接") {
+                                UIPasteboard.general.string = url.absoluteString
+                                copiedUpdateLink = true
+                            }
                         }
+                        updateDownloadProgress
                     case .failed:
                         Text("检查失败，请检查网络后重试")
                             .foregroundStyle(.secondary)
@@ -970,5 +1137,44 @@ struct ContentView: View {
         let s = Int(seconds)
         return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
                          : String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+
+struct ShareItem: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
+/// 系统共享表单：选 LC / SideStore 安装 IPA
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+/// 文件行小字：大小 + 视频时长（异步加载）
+private struct FileMetaText: View {
+    let file: ContentView.LocalFile
+    @State private var duration: Double?
+    var body: some View {
+        Text(meta).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            .task {
+                guard file.isVideo else { return }
+                let asset = AVURLAsset(url: file.url)
+                if let d = try? await asset.load(.duration), d.seconds.isFinite {
+                    duration = d.seconds
+                }
+            }
+    }
+    private var meta: String {
+        let size = ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)
+        guard let duration else { return size }
+        let s = Int(duration)
+        let t = s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
+                          : String(format: "%d:%02d", s / 60, s % 60)
+        return "\(size) · \(t)"
     }
 }
