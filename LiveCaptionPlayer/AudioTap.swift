@@ -5,10 +5,17 @@ import MediaToolbox
 /// 下混为单声道并重采样到 16kHz Float32，回调给字幕引擎。
 final class AudioTap {
     var onSamples: (([Float]) -> Void)?
+    /// 安装结果回调：(成功, 说明)，供调试日志
+    var onStatus: ((Bool, String) -> Void)?
     fileprivate var format: AudioStreamBasicDescription?
 
-    func install(on item: AVPlayerItem) async {
-        guard let track = try? await item.asset.loadTracks(withMediaType: .audio).first else { return }
+    @discardableResult
+    func install(on item: AVPlayerItem) async -> Bool {
+        let tracks = (try? await item.asset.loadTracks(withMediaType: .audio)) ?? []
+        guard let track = tracks.first else {
+            onStatus?(false, "资产暂无音频轨（HLS 轨道未加载完）")
+            return false
+        }
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
             clientInfo: Unmanaged.passRetained(self).toOpaque(),
@@ -35,12 +42,17 @@ final class AudioTap {
         var tap: Unmanaged<MTAudioProcessingTap>?
         let status = MTAudioProcessingTapCreate(
             kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
-        guard status == noErr, let tap else { return }
+        guard status == noErr, let tap else {
+            onStatus?(false, "MTAudioProcessingTap 创建失败 status=\(status)")
+            return false
+        }
         let params = AVMutableAudioMixInputParameters(track: track)
         params.audioTapProcessor = tap.takeUnretainedValue()
         let mix = AVMutableAudioMix()
         mix.inputParameters = [params]
         item.audioMix = mix
+        onStatus?(true, "tap 已挂到音频轨 trackID=\(track.trackID)")
+        return true
     }
 
     private func handle(bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int) {

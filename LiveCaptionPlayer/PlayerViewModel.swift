@@ -21,11 +21,20 @@ final class PlayerViewModel: ObservableObject {
     private var lastSavedSecond = -1
     private var pipController: AVPictureInPictureController?
     weak var playerLayer: AVPlayerLayer?
+    private var tapTask: Task<Void, Never>?
+    private var tapInstalledTrackID: CMPersistentTrackID?
 
     init() {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         tap.onSamples = { [weak self] samples in self?.captions?.append(samples) }
+        tap.onStatus = { [weak self] ok, message in
+            Task { @MainActor in
+                self?.captions?.logCapture(
+                    key: ok ? "tap-installed" : "tap-failed-\(message)",
+                    message: "[音频捕获\(ok ? "" : "未就绪")：\(message)]")
+            }
+        }
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main
         ) { [weak self] time in
@@ -63,7 +72,7 @@ final class PlayerViewModel: ObservableObject {
         currentHeaders = headers
         captions?.reset()
         captions?.startPrefetch(asset: asset, from: 0, headers: headers)
-        Task { await tap.install(on: item) }
+        scheduleTapInstall(on: item)
         // 进度记忆：同 URL 续播（离结尾太近则从头）
         if let saved = Self.savedProgress(for: currentURLString ?? ""), saved > 5 {
             Task {
@@ -75,6 +84,47 @@ final class PlayerViewModel: ObservableObject {
         }
         player.play()
         player.rate = rate
+    }
+
+    /// 等 item readyToPlay 且音频轨加载后再挂 tap；轨道变化时重挂。
+    /// HLS（尤其加密 HLS）轨道是异步出现的，过早挂 audioMix 会无效、
+    /// 实时识别收不到 PCM。挂上后若长时间无 PCM，日志明确告警。
+    private func scheduleTapInstall(on item: AVPlayerItem) {
+        tapTask?.cancel()
+        tapInstalledTrackID = nil
+        tapTask = Task { [weak self] in
+            var warnedNoPCM = false
+            for tick in 0..<120 {  // 最多等 60 秒
+                if Task.isCancelled { return }
+                guard let self, self.player.currentItem === item else { return }
+                if item.status == .failed {
+                    self.captions?.logCapture(
+                        key: "item-failed",
+                        message: "[播放失败：\(item.error?.localizedDescription ?? "未知错误")，无音频可捕获]")
+                    return
+                }
+                let tracks = (try? await item.asset.loadTracks(withMediaType: .audio)) ?? []
+                if item.status == .readyToPlay, let track = tracks.first,
+                   self.tapInstalledTrackID != track.trackID {
+                    if await self.tap.install(on: item) {
+                        self.tapInstalledTrackID = track.trackID
+                    }
+                }
+                // 播放中 8 秒仍无 PCM：明确告警原因方向
+                if !warnedNoPCM, tick > 16, self.player.rate > 0,
+                   (self.captions?.receivedSamples ?? 0) == 0 {
+                    warnedNoPCM = true
+                    self.captions?.logCapture(
+                        key: "no-pcm",
+                        message: "[音频捕获告警：播放中 8 秒未收到 PCM（tap已挂=\(self.tapInstalledTrackID != nil)，item状态=\(item.status.rawValue)，音频轨数=\(tracks.count)）。若为加密/DRM 流可能无法捕获]")
+                }
+                if self.tapInstalledTrackID != nil,
+                   (self.captions?.receivedSamples ?? 0) > 0 {
+                    return  // 捕获正常，结束轮询
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
     }
 
     func togglePlay() {

@@ -470,10 +470,11 @@ struct ContentView: View {
                          : "正在连接下载服务器…")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-            case .loading:
+            case .loading(let local):
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text("正在加载模型…").font(.footnote).foregroundStyle(.secondary)
+                    Text(local ? "正在加载本地模型…" : "正在加载模型…")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             case .failed(let message, let detail):
                 VStack(alignment: .leading, spacing: 6) {

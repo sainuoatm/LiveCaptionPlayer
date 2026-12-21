@@ -121,7 +121,7 @@ enum DownloadEndpoint: String, CaseIterable, Identifiable {
 enum ModelState: Equatable {
     case idle
     case downloading(fraction: Double, downloaded: Int64, total: Int64)
-    case loading
+    case loading(local: Bool)
     case ready
     case failed(message: String, detail: String)
 }
@@ -136,7 +136,7 @@ final class CaptionEngine: ObservableObject {
         switch modelState {
         case .idle: return "模型未下载"
         case .downloading(let f, _, _): return "正在下载模型 \(Int(f * 100))%…"
-        case .loading: return "正在加载模型…"
+        case .loading(let local): return local ? "正在加载本地模型…" : "正在加载模型…"
         case .ready: return "模型就绪"
         case .failed(let m, _): return m
         }
@@ -191,6 +191,8 @@ final class CaptionEngine: ObservableObject {
     private var prefetchEpoch = 0
     /// 实时音频缓冲首采样对应的视频时间（近似），用于窗口起始换算
     private var bufferStartVideoTime: Double?
+    /// 本次播放累计收到的 PCM 采样数（调试：确认 tap 是否真的拿到音频）
+    private(set) var receivedSamples = 0
 
     private let sampleRate = 16000
     /// 识别窗口长度（秒），设置可选 3/4/6，默认 4（3 秒误听明显增多）
@@ -206,8 +208,31 @@ final class CaptionEngine: ObservableObject {
 
     func loadModel(_ model: WhisperModel, endpoint: DownloadEndpoint = .mirror, force: Bool = false) async {
         if case .downloading = modelState { return }
-        if modelState == .loading { return }
+        if case .loading = modelState { return }
         guard force || loadedModel != model || whisper == nil else { return }
+        // 本地已有完整模型：直接本地加载，跳过联网检查/下载
+        // （旧实现每次启动都走 WhisperKit.download，本地已下载也显示
+        // 「正在连接下载服务器…」）
+        if let local = Self.localModelFolder(for: model) {
+            modelState = .loading(local: true)
+            do {
+                whisper = try await WhisperKit(WhisperKitConfig(
+                    model: model.rawValue,
+                    modelEndpoint: endpoint.url,
+                    modelFolder: local.path,
+                    download: false
+                ))
+                loadedModel = model
+                modelState = .ready
+                startWorkerIfNeeded()
+                return
+            } catch {
+                // 本地文件损坏：清掉记录，落到下面重新下载
+                UserDefaults.standard.removeObject(forKey: Self.folderKey(model))
+                whisper = nil
+                loadedModel = nil
+            }
+        }
         modelState = .downloading(fraction: 0, downloaded: 0, total: 0)
         do {
             let folder = try await WhisperKit.download(
@@ -222,7 +247,8 @@ final class CaptionEngine: ObservableObject {
                     self.modelState = .downloading(fraction: fraction, downloaded: done, total: total)
                 }
             }
-            modelState = .loading
+            UserDefaults.standard.set(folder.path, forKey: Self.folderKey(model))
+            modelState = .loading(local: false)
             whisper = try await WhisperKit(WhisperKitConfig(
                 model: model.rawValue,
                 modelEndpoint: endpoint.url,
@@ -238,6 +264,45 @@ final class CaptionEngine: ObservableObject {
             modelState = .failed(message: Self.friendlyMessage(for: error),
                                   detail: String(describing: error))
         }
+    }
+
+    private static func folderKey(_ model: WhisperModel) -> String {
+        "modelFolder.\(model.rawValue)"
+    }
+
+    /// 本地模型目录是否完整：三个 CoreML 组件齐全才算下载完成
+    private static func isCompleteModelFolder(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        let required = ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc",
+                        "TextDecoder.mlmodelc"]
+        return required.allSatisfy {
+            fm.fileExists(atPath: url.appendingPathComponent($0).path)
+        }
+    }
+
+    /// 查找本地已下载的模型目录：先查上次下载记录的路径，
+    /// 再扫 WhisperKit 默认下载位置（Documents/huggingface/models/...）
+    private static func localModelFolder(for model: WhisperModel) -> URL? {
+        if let path = UserDefaults.standard.string(forKey: folderKey(model)) {
+            let url = URL(fileURLWithPath: path)
+            if isCompleteModelFolder(url) { return url }
+        }
+        let fm = FileManager.default
+        let bases: [URL] = [
+            fm.urls(for: .documentDirectory, in: .userDomainMask).first,
+            fm.urls(for: .cachesDirectory, in: .userDomainMask).first,
+            fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+        ].compactMap { $0 }
+        for base in bases {
+            let candidate = base
+                .appendingPathComponent("huggingface/models/argmaxinc/whisperkit-coreml")
+                .appendingPathComponent(model.rawValue)
+            if isCompleteModelFolder(candidate) {
+                UserDefaults.standard.set(candidate.path, forKey: folderKey(model))
+                return candidate
+            }
+        }
+        return nil
     }
 
     private static func friendlyMessage(for error: Error) -> String {
@@ -261,6 +326,11 @@ final class CaptionEngine: ObservableObject {
     }
 
     private func enqueue(_ samples: [Float]) {
+        if receivedSamples == 0 {
+            logCapture(key: "pcm-first",
+                       message: "[音频捕获正常：已收到 PCM 采样，实时识别工作]")
+        }
+        receivedSamples += samples.count
         lock.lock()
         if buffer.isEmpty {
             // 缓冲为空时，新采样近似对应当前播放位置
@@ -278,6 +348,7 @@ final class CaptionEngine: ObservableObject {
     }
 
     func reset() {
+        receivedSamples = 0
         lock.lock(); buffer.removeAll(); lock.unlock()
         bufferStartVideoTime = nil
         lastRealtimeText = nil
@@ -757,6 +828,11 @@ final class CaptionEngine: ObservableObject {
     }
 
     /// 系统提示同类只记一次（换视频或清空日志后可再记）
+    /// 音频捕获状态日志（播放器侧调用，同类只记一次）
+    func logCapture(key: String, message: String) {
+        addSystemLog(key: key, message: message)
+    }
+
     private func addSystemLog(key: String, message: String) {
         guard systemLogKeys.insert(key).inserted else { return }
         addDebug(DebugEntry(id: UUID(), videoTime: videoTimeProvider(),
