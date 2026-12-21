@@ -25,6 +25,8 @@ struct ContentView: View {
     @State private var copiedUpdateLink = false
     @State private var deeplKeyInput = ""
     @State private var deeplKeySaved = DeepLKeychain.load() != nil
+    @State private var deeplTestResult: String?
+    @State private var deeplTesting = false
     @State private var showFileImporter = false
     @State private var localFiles: [LocalFile] = []
     @State private var shareItem: ShareItem?
@@ -1021,6 +1023,23 @@ struct ContentView: View {
                                 deeplKeySaved = false
                             }
                         }
+                    }
+                    HStack {
+                        Button(deeplTesting ? "测试中…" : "测试 key") {
+                            deeplTesting = true
+                            deeplTestResult = nil
+                            Task {
+                                deeplTestResult = await DeepLTranslator.shared.testKey()
+                                deeplTesting = false
+                            }
+                        }
+                        .disabled(deeplTesting || !deeplKeySaved)
+                        if deeplTesting { ProgressView() }
+                    }
+                    if let deeplTestResult {
+                        Text(deeplTestResult)
+                            .font(.footnote)
+                            .foregroundStyle(deeplTestResult.hasPrefix("✓") ? .green : .red)
                     }
                     Text("DeepL Free key 以 :fx 结尾自动走免费域名；无 key 时自动跳过走 Google。key 只存本机 Keychain。")
                         .font(.footnote).foregroundStyle(.secondary)

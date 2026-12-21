@@ -110,3 +110,31 @@ enum DeepLKeychain {
         SecItemDelete(query as CFDictionary)
     }
 }
+
+extension DeepLTranslator {
+    /// 测试 key：发一句测试翻译 + 查 usage 额度，返回可读结果（不含 key）
+    func testKey() async -> String {
+        guard let apiKey = DeepLKeychain.load(), !apiKey.isEmpty else {
+            return "未保存 key，请先填入并保存"
+        }
+        let host = apiKey.hasSuffix(":fx") ? "api-free.deepl.com" : "api.deepl.com"
+        let result = await translate("こんにちは、テストです")
+        var lines: [String] = []
+        if let text = result.text {
+            lines.append("✓ 可用，测试译文：\(text)")
+        } else {
+            lines.append("✗ 失败：\(result.failure ?? "未知原因")")
+        }
+        var req = URLRequest(url: URL(string: "https://\(host)/v2/usage")!)
+        req.timeoutInterval = 5
+        req.setValue("DeepL-Auth-Key \(apiKey)", forHTTPHeaderField: "Authorization")
+        if let (data, response) = try? await URLSession.shared.data(for: req),
+           (response as? HTTPURLResponse)?.statusCode == 200,
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let used = obj["character_count"] as? Int,
+           let limit = obj["character_limit"] as? Int {
+            lines.append("额度已用 \(used) / \(limit) 字符")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
