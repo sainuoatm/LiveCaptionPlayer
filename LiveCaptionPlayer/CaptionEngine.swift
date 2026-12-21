@@ -263,6 +263,8 @@ final class CaptionEngine: ObservableObject {
     private var lastRealtimeText: String?
     /// 识别原始结果日志计数（只记前若干次与异常情况，避免刷屏）
     private var rawTranscribeLogCount = 0
+    /// 预识别入队/丢弃决策日志计数（前若干次全记，定位不上屏原因）
+    private var timelineDecisionLogCount = 0
     private var lastPrefetchText: String?
 
     /// 模型下载持久目录（Application Support，不会被系统像 Caches 那样清理）
@@ -722,6 +724,16 @@ final class CaptionEngine: ObservableObject {
                 ? HLSAudioSource(url: asset.url, headers: headers) : nil
             hlsPipelineActive = false
         }
+        // 同一视频、同一位置的重复触发（load+续播 seek 等连发）直接忽略：
+        // 旧实现每次都清空 timeline 并自增 epoch，正在识别的结果被 epoch
+        // 丢弃、已入队字幕被清掉，慢模型（kotoba）永远追不上、永不上屏
+        if sameVideo, prefetchLoopRunning, abs(from - prefetchFrom) < 1.5,
+           coveredUntil > from {
+            prefetchTriggerCount += 1
+            addSystemLog(key: "prefetch-dup-trigger-\(prefetchTriggerCount)",
+                         message: "[预识别重复触发已忽略：from=\(String(format: "%.1f", from))s 已覆盖到 \(String(format: "%.1f", coveredUntil))s，不清时间线]")
+            return
+        }
         prefetchFrom = from
         lastPrefetchText = nil
         lastPrefetchAccepted = nil
@@ -802,6 +814,14 @@ final class CaptionEngine: ObservableObject {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
             }
+            // 落后播放位置太多（慢模型推理跟不上步进）就跳到当前播放处：
+            // 过期音频识别出来也已过上屏时间，只会越追越远、永无字幕
+            let nowPlaying = videoTimeProvider()
+            if coveredUntil < nowPlaying - 10 {
+                logTimelineDecision("预识别落后播放 \(String(format: "%.0f", nowPlaying - coveredUntil))s，跳过过期段 \(String(format: "%.0f", coveredUntil))→\(String(format: "%.0f", nowPlaying))s 追赶")
+                coveredUntil = nowPlaying
+                prefetchFrom = nowPlaying
+            }
             let target = videoTimeProvider() + prefetchAhead
             if coveredUntil >= target {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -840,15 +860,36 @@ final class CaptionEngine: ObservableObject {
                     continue
                 }
                 let segSeconds = Double(samples.count) / Double(sampleRate)
+                // kotoba/Qwen3 推理慢（kotoba 未量化编码器每窗约 7-8s）：
+                // Whisper 编码器固定 30s mel，4s 窗与 10s 整段单次成本相近，
+                // 故慢模型整段（10s）一次识别、不重叠步进，调用数降到 1/5，
+                // 才能跟上播放；快模型保持 4s 窗/2s 步进的细粒度时间戳
+                let slowModel = loadedModel == .kotoba || loadedModel == .qwen3
+                let chunkSeconds = slowModel ? segSeconds : windowSeconds
+                let chunkStep = slowModel ? segSeconds : stepSeconds
                 var offset = 0.0
                 while offset + 1.5 <= segSeconds {
-                    if loopId != prefetchLoopId || epoch != prefetchEpoch { break }
+                    if loopId != prefetchLoopId || epoch != prefetchEpoch {
+                        logTimelineDecision("epoch 变化丢弃段 \(String(format: "%.0f", segStart + offset))s（seek/重复触发）")
+                        break
+                    }
+                    // 本窗结束时已过期（播放位置已越过窗尾+宽限）就跳过不识别
+                    if segStart + offset + chunkSeconds
+                        < videoTimeProvider() - Self.captionGraceSeconds {
+                        logTimelineDecision("跳过已过期窗 \(String(format: "%.0f", segStart + offset))-\(String(format: "%.0f", segStart + offset + chunkSeconds))s（播放已到 \(String(format: "%.0f", videoTimeProvider()))s）")
+                        offset += chunkStep
+                        continue
+                    }
                     let startIdx = Int(offset * Double(sampleRate))
-                    let endIdx = min(startIdx + windowSamples, samples.count)
+                    let endIdx = min(startIdx + Int(chunkSeconds * Double(sampleRate)),
+                                     samples.count)
                     let chunk = Array(samples[startIdx..<endIdx])
                     if let (segments, infer, ctx) = await transcribeChunk(
                         chunk, context: contextEnabled ? lastPrefetchText : nil) {
-                        if loopId != prefetchLoopId || epoch != prefetchEpoch { break }
+                        if loopId != prefetchLoopId || epoch != prefetchEpoch {
+                            logTimelineDecision("识别完成但 epoch 已变，丢弃 \(segments.count) 句（窗 \(String(format: "%.0f", segStart + offset))s）")
+                            break
+                        }
                         for seg in segments {
                             let segStartTime = segStart + offset + seg.start
                             let segEndTime = segStart + offset + max(seg.end, seg.start)
@@ -858,6 +899,7 @@ final class CaptionEngine: ObservableObject {
                             if let accepted = lastPrefetchAccepted,
                                segStartTime - accepted.start <= 15,
                                Self.isRepeatLoop(accepted.text, seg.text) {
+                                logTimelineDecision("幻听循环去重丢弃「\(String(seg.text.prefix(20)))」@\(String(format: "%.0f", segStartTime))s")
                                 lastPrefetchText = nil
                                 continue
                             }
@@ -873,6 +915,7 @@ final class CaptionEngine: ObservableObject {
                             // 变体，只保留一条（更长/更完整的），显示与日志
                             // 都不连刷
                             if let kept = resolveTimelineVariant(entry) {
+                                logTimelineDecision("时间段变体去重：保留「\(String(kept.original.prefix(20)))」@\(String(format: "%.0f", kept.start))-\(String(format: "%.0f", kept.end))s")
                                 lastPrefetchText = kept.original
                                 lastPrefetchAccepted = (kept.original, kept.start)
                                 continue
@@ -886,6 +929,7 @@ final class CaptionEngine: ObservableObject {
                                 last.translated = nil
                                 last.translatedSource = nil
                                 timeline[timeline.count - 1] = last
+                                logTimelineDecision("碎片合并入上一句「\(String(last.original.prefix(20)))」@\(String(format: "%.0f", last.start))-\(String(format: "%.0f", last.end))s")
                                 lastPrefetchText = last.original
                                 lastPrefetchAccepted = (last.original, last.start)
                                 continue
@@ -895,17 +939,21 @@ final class CaptionEngine: ObservableObject {
                                     && Self.isSimilar($0.original, seg.text)
                             }
                             if dup {
+                                logTimelineDecision("相似重复丢弃「\(String(seg.text.prefix(20)))」@\(String(format: "%.0f", segStartTime))s")
                                 // 窗口重叠的正常重复也清上下文，避免喂出循环
                                 lastPrefetchText = nil
                                 continue
                             }
                             timeline.append(entry)
+                            logTimelineDecision("入队「\(String(entry.original.prefix(20)))」@\(String(format: "%.0f", entry.start))-\(String(format: "%.0f", entry.end))s 播放=\(String(format: "%.0f", videoTimeProvider()))s\(entry.end + Self.captionGraceSeconds < videoTimeProvider() ? "（入队时已过期，不会上屏）" : "")")
                             timeline.sort { $0.start < $1.start }
                             lastPrefetchText = seg.text
                             lastPrefetchAccepted = (seg.text, segStartTime)
                         }
+                    } else {
+                        logTimelineDecision("窗 \(String(format: "%.0f", segStart + offset))s 识别无输出（静音/全被过滤，见识别原始日志）")
                     }
-                    offset += stepSeconds
+                    offset += chunkStep
                 }
                 if loopId == prefetchLoopId, epoch == prefetchEpoch {
                     coveredUntil = segStart + segSeconds
@@ -1360,6 +1408,16 @@ final class CaptionEngine: ObservableObject {
                             translated: nil, inferSeconds: 0, source: "系统"))
     }
 
+    /// 预识别条目入队/丢弃决策日志：前 20 次全记。字幕「识别了却不上屏」
+    /// 时靠它区分：入队了但插入时已过期 / 被去重合并丢弃 / epoch 丢弃
+    private func logTimelineDecision(_ message: String) {
+        timelineDecisionLogCount += 1
+        guard timelineDecisionLogCount <= 20 else { return }
+        addDebug(DebugEntry(id: UUID(), videoTime: videoTimeProvider(),
+                            original: "[时间线#\(timelineDecisionLogCount) \(message)]",
+                            translated: nil, inferSeconds: 0, source: "系统"))
+    }
+
     /// kotoba 文件夹里的 config/generation_config 带 large-v3 的 alignment_heads，
     /// 蒸馏的 2 层解码器没有这些层，WhisperKit 读到可能导致时间戳对齐异常/空结果：
     /// 加载前剥掉该字段（只改本地副本）
@@ -1635,7 +1693,7 @@ final class CaptionEngine: ObservableObject {
         var segments = results.flatMap(\.segments)
         logRawTranscribe("segments=\(segments.count) 原始文本=「\(String(results.map(\.text).joined().prefix(60)))」"
             + segments.prefix(2).map { " [noSpeech=\(String(format: "%.2f", $0.noSpeechProb)) avgLogprob=\(String(format: "%.2f", $0.avgLogprob)) \($0.start)-\($0.end)s]" }.joined()
-            + " rms=\(String(format: "%.4f", rms)) model=\(loadedModel?.shortName ?? "?")")
+            + " rms=\(String(format: "%.4f", rms)) infer=\(String(format: "%.1f", infer))s model=\(loadedModel?.shortName ?? "?")")
         if hallucinationFilter {
             let before = segments.count
             segments = segments.filter { segment in
