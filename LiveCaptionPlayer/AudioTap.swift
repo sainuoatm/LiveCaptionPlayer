@@ -39,7 +39,13 @@ final class AudioTap {
                 me.handle(bufferList: bufferListInOut, frames: Int(numberFramesOut.pointee))
             }
         )
+        // Xcode 26 起 MTAudioProcessingTapCreate 的 out 参数改为
+        // MTAudioProcessingTap?（旧版 Unmanaged<...>），按编译器版本分开
+        #if compiler(>=6.2)
+        var tap: MTAudioProcessingTap?
+        #else
         var tap: Unmanaged<MTAudioProcessingTap>?
+        #endif
         let status = MTAudioProcessingTapCreate(
             kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
         guard status == noErr, let tap else {
@@ -47,7 +53,11 @@ final class AudioTap {
             return false
         }
         let params = AVMutableAudioMixInputParameters(track: track)
+        #if compiler(>=6.2)
+        params.audioTapProcessor = tap
+        #else
         params.audioTapProcessor = tap.takeUnretainedValue()
+        #endif
         let mix = AVMutableAudioMix()
         mix.inputParameters = [params]
         item.audioMix = mix
