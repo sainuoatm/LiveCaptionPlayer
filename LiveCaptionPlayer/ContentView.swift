@@ -7,6 +7,12 @@ enum CaptionPosition: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum TranslationEngine: String, CaseIterable, Identifiable {
+    case googleFirst = "Google 优先（苹果兜底）"
+    case appleOnly = "仅苹果（离线）"
+    var id: String { rawValue }
+}
+
 struct ContentView: View {
     @StateObject private var vm = PlayerViewModel()
     @StateObject private var captions = CaptionEngine()
@@ -31,6 +37,8 @@ struct ContentView: View {
     @AppStorage("prefetchAhead") private var prefetchAhead = 30.0
     @AppStorage("windowSeconds") private var windowSeconds = 4.0
     @AppStorage("contextOn") private var contextOn = true
+    @AppStorage("translationEngine") private var translationEngineRaw =
+        TranslationEngine.googleFirst.rawValue
     @State private var refOriginalURL = ReferenceSubtitles.artplayerOriginalURL
     @State private var refTranslatedURL = ReferenceSubtitles.artplayerTranslatedURL
     @State private var copiedLog = false
@@ -148,31 +156,64 @@ struct ContentView: View {
                 target: Locale.Language(identifier: "zh-Hans")
             ) { session in
                 try? await session.prepareTranslation()
+                // 已尝试过 Google 的句子（id -> 当时原文，原文被合并改写后可重试）
+                var googleAttempted: [UUID: String] = [:]
                 while !Task.isCancelled {
+                    let googleFirst = translationEngineRaw
+                        == TranslationEngine.googleFirst.rawValue
                     // 显示中的句子 + 日志里还没译的（已被新句替换的也要补译进日志）
+                    // + 预识别时间线提前翻译，播放到时译文已就绪。
+                    // Google 优先时，已有苹果译文但还没试过 Google 的也算待处理
                     var seen = Set<UUID>()
-                    var pending: [(id: UUID, original: String)] = []
-                    for line in captions.lines where line.translated == nil {
-                        if seen.insert(line.id).inserted { pending.append((line.id, line.original)) }
-                    }
-                    for entry in captions.debugLog where entry.translated == nil && entry.source != "系统" {
-                        if seen.insert(entry.id).inserted { pending.append((entry.id, entry.original)) }
-                    }
-                    // 预识别时间线提前翻译，播放到时译文已就绪
-                    for entry in captions.timeline where entry.translated == nil {
-                        if seen.insert(entry.id).inserted { pending.append((entry.id, entry.original)) }
-                    }
-                    for line in pending {
-                        if let response = try? await session.translate(line.original) {
-                            if let idx = captions.lines.firstIndex(where: { $0.id == line.id }) {
-                                captions.lines[idx].translated = response.targetText
-                                // 译文刚到，延长停留避免立刻淡出
-                                captions.lines[idx].shownAt = Date()
-                            }
-                            captions.noteTimelineTranslation(id: line.id,
-                                                             translated: response.targetText)
+                    var pending: [(id: UUID, original: String, hasTranslation: Bool)] = []
+                    func consider(id: UUID, original: String,
+                                  translated: String?, source: String?) {
+                        guard seen.insert(id).inserted else { return }
+                        let needsApple = translated == nil
+                        let needsGoogle = googleFirst && source != "Google"
+                            && googleAttempted[id] != original
+                        if needsApple || needsGoogle {
+                            pending.append((id, original, translated != nil))
                         }
                     }
+                    for line in captions.lines {
+                        consider(id: line.id, original: line.original,
+                                 translated: line.translated,
+                                 source: line.translatedSource)
+                    }
+                    for entry in captions.debugLog where entry.source != "系统" {
+                        consider(id: entry.id, original: entry.original,
+                                 translated: entry.translated,
+                                 source: entry.translatedSource)
+                    }
+                    for entry in captions.timeline {
+                        consider(id: entry.id, original: entry.original,
+                                 translated: entry.translated,
+                                 source: entry.translatedSource)
+                    }
+                    for line in pending {
+                        // Google 异步请求，不阻塞上屏；回来后替换苹果译文。
+                        // 失败/超时/限流返回 nil，保留苹果译文兜底
+                        if googleFirst, googleAttempted[line.id] != line.original {
+                            googleAttempted[line.id] = line.original
+                            let id = line.id, original = line.original
+                            Task { @MainActor in
+                                if let text = await GoogleTranslator.shared
+                                    .translate(original) {
+                                    captions.applyTranslation(
+                                        id: id, translated: text, source: "Google")
+                                }
+                            }
+                        }
+                        // 苹果译文先上屏（本地快），Google 回来再替换
+                        if !line.hasTranslation,
+                           let response = try? await session.translate(line.original) {
+                            captions.applyTranslation(id: line.id,
+                                                      translated: response.targetText,
+                                                      source: "苹果")
+                        }
+                    }
+                    if googleAttempted.count > 1000 { googleAttempted.removeAll() }
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
             }
@@ -740,6 +781,9 @@ struct ContentView: View {
                     }
                     Picker("识别语言", selection: $languageRaw) {
                         ForEach(CaptionLanguage.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    }
+                    Picker("翻译引擎", selection: $translationEngineRaw) {
+                        ForEach(TranslationEngine.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
                     Picker("字幕位置", selection: $positionRaw) {
                         ForEach(CaptionPosition.allCases) { Text($0.rawValue).tag($0.rawValue) }

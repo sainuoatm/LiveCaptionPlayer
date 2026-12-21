@@ -21,6 +21,8 @@ struct CaptionLine: Identifiable, Equatable {
     let id = UUID()
     var original: String
     var translated: String?
+    /// 译文来源：Google / 苹果
+    var translatedSource: String?
     /// 该句语音在视频中的近似时间（秒）
     var videoTime: Double = 0
     var endTime: Double = 0
@@ -37,6 +39,7 @@ struct TimedCaption: Identifiable, Equatable {
     var end: Double
     var original: String
     var translated: String?
+    var translatedSource: String?
     var inferSeconds: Double = 0
     var contextUsed: Bool = false
     var windowStart: Double = 0
@@ -55,6 +58,8 @@ struct DebugEntry: Identifiable, Equatable {
     var videoTime: Double
     var original: String
     var translated: String?
+    /// 译文来源：Google / 苹果
+    var translatedSource: String?
     var inferSeconds: Double
     /// 语音窗口结束到字幕上屏的延迟（毫秒），上屏后回填
     var displayLatencyMs: Int?
@@ -80,7 +85,8 @@ struct DebugEntry: Identifiable, Equatable {
         let latency = displayLatencyMs.map { " | 上屏延迟\($0)ms" } ?? ""
         let src = " | \(source)"
         let ctx = source == "系统" ? "" : (contextUsed ? " | 带上下文" : " | 无上下文")
-        return "[\(stamp)\(range)\(win)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s\(latency)\(src)\(ctx)"
+        let tsrc = translatedSource.map { " | 译:\($0)" } ?? ""
+        return "[\(stamp)\(range)\(win)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s\(latency)\(src)\(ctx)\(tsrc)"
     }
 }
 
@@ -696,6 +702,7 @@ final class CaptionEngine: ObservableObject {
                                 last.original += seg.text
                                 last.end = max(last.end, segEndTime)
                                 last.translated = nil
+                                last.translatedSource = nil
                                 timeline[timeline.count - 1] = last
                                 lastPrefetchText = last.original
                                 lastPrefetchAccepted = (last.original, last.start)
@@ -1004,6 +1011,7 @@ final class CaptionEngine: ObservableObject {
             replaced.end = max(replaced.end, entry.end)
             replaced.original = entry.original
             replaced.translated = nil
+            replaced.translatedSource = nil
             replaced.inferSeconds = entry.inferSeconds
             replaced.contextUsed = entry.contextUsed
             replaced.windowStart = entry.windowStart
@@ -1041,30 +1049,53 @@ final class CaptionEngine: ObservableObject {
         if shownTimelineId != entry.id {
             shownTimelineId = entry.id
             lines = [CaptionLine(original: entry.original, translated: entry.translated,
+                                 translatedSource: entry.translatedSource,
                                  videoTime: entry.start, endTime: entry.end,
                                  inferSeconds: entry.inferSeconds)]
             if loggedTimelineIds.insert(entry.id).inserted {
                 addDebug(DebugEntry(id: entry.id, videoTime: entry.start,
                                     original: entry.original,
                                     translated: entry.translated,
+                                    translatedSource: entry.translatedSource,
                                     inferSeconds: entry.inferSeconds,
                                     displayLatencyMs: 0, source: "预识别",
                                     contextUsed: entry.contextUsed,
                                     sentenceEnd: entry.end,
                                     windowStart: entry.windowStart))
             }
-        } else if let translated = entry.translated, lines.first?.translated == nil {
+        } else if let translated = entry.translated,
+                  lines.first?.translated != translated {
             lines[0].translated = translated
+            lines[0].translatedSource = entry.translatedSource
         }
         return true
     }
 
     /// 翻译回填时间线（提前翻译，播放到时译文已就绪）
-    func noteTimelineTranslation(id: UUID, translated: String) {
+    func noteTimelineTranslation(id: UUID, translated: String, source: String? = nil) {
         if let idx = timeline.firstIndex(where: { $0.id == id }) {
             timeline[idx].translated = translated
+            timeline[idx].translatedSource = source
         }
-        noteTranslation(lineId: id, translated: translated)
+        noteTranslation(lineId: id, translated: translated, source: source)
+    }
+
+    /// 统一回填译文：时间线 + 日志 + 当前显示行。
+    /// Google 译文回来替换苹果译文时走这里；已是 Google 译文则不被苹果覆盖。
+    func applyTranslation(id: UUID, translated: String, source: String) {
+        if source != "Google" {
+            if let e = timeline.first(where: { $0.id == id }),
+               e.translatedSource == "Google" { return }
+            if let d = debugLog.first(where: { $0.id == id }),
+               d.translatedSource == "Google" { return }
+        }
+        noteTimelineTranslation(id: id, translated: translated, source: source)
+        for idx in lines.indices
+        where lines[idx].id == id || shownTimelineId == id {
+            lines[idx].translated = translated
+            lines[idx].translatedSource = source
+            lines[idx].shownAt = Date()
+        }
     }
 
     private func flushPending() {
@@ -1092,9 +1123,10 @@ final class CaptionEngine: ObservableObject {
     }
 
     /// 翻译完成后回填日志
-    func noteTranslation(lineId: UUID, translated: String) {
+    func noteTranslation(lineId: UUID, translated: String, source: String? = nil) {
         if let idx = debugLog.firstIndex(where: { $0.id == lineId }) {
             debugLog[idx].translated = translated
+            debugLog[idx].translatedSource = source
         }
     }
 
@@ -1479,6 +1511,7 @@ final class CaptionEngine: ObservableObject {
             if let idx = debugLog.firstIndex(where: { $0.id == id }) {
                 debugLog[idx].original = mergedText
                 debugLog[idx].translated = nil
+                debugLog[idx].translatedSource = nil
                 debugLog[idx].sentenceEnd = end
             }
         }
@@ -1489,6 +1522,7 @@ final class CaptionEngine: ObservableObject {
             pending[pending.count - 1].line.original = merged
             pending[pending.count - 1].line.endTime = end
             pending[pending.count - 1].line.translated = nil
+            pending[pending.count - 1].line.translatedSource = nil
             apply(id: last.line.id, mergedText: merged)
             return true
         }
@@ -1499,6 +1533,7 @@ final class CaptionEngine: ObservableObject {
             lines[lines.count - 1].original = merged
             lines[lines.count - 1].endTime = end
             lines[lines.count - 1].translated = nil
+            lines[lines.count - 1].translatedSource = nil
             lines[lines.count - 1].shownAt = Date() // 合并后延长停留
             apply(id: last.id, mergedText: merged)
             return true
