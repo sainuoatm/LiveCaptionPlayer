@@ -50,6 +50,8 @@ struct ContentView: View {
     @AppStorage("captionOffsetY") private var captionOffsetY = 0.0
     @State private var captionDragStart: Double?
     @State private var debugExpanded = false
+    @State private var modelToDelete: WhisperModel?
+    @State private var modelNotice: String?
 
     private var displayMode: CaptionDisplayMode {
         CaptionDisplayMode(rawValue: displayModeRaw) ?? .bilingual
@@ -496,12 +498,12 @@ struct ContentView: View {
                     Spacer()
                     Button("下载") { retryModel(force: true) }.font(.footnote)
                 }
-            case .downloading(let fraction, let done, let total):
+            case .downloading(_, let fraction, let done, let total):
                 VStack(alignment: .leading, spacing: 4) {
                     ProgressView(value: fraction)
                     Text(total > 0
-                         ? "下载模型 \(Int(fraction * 100))%（\(mb(done))/\(mb(total)) MB）"
-                         : "正在连接下载服务器…")
+                         ? "下载模型 \(Int(fraction * 100))%（约 \(mb(done))/\(mb(total)) MB）"
+                         : "下载模型 \(Int(fraction * 100))%…")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             case .loading(let local):
@@ -665,6 +667,54 @@ struct ContentView: View {
         }
     }
 
+
+    /// 模型管理一行：状态（使用中/已下载大小/未下载）+ 下载/切换/删除
+    @ViewBuilder
+    private func modelRow(_ model: WhisperModel) -> some View {
+        let size = captions.modelSizes[model] ?? 0
+        let downloaded = size > 0
+        let inUse = captions.activeModel == model
+        let isDownloading: Bool = {
+            if case .downloading(let m, _, _, _) = captions.modelState { return m == model }
+            return false
+        }()
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.label).font(.subheadline)
+                    Text(inUse ? "使用中 · 已下载 \(mb(size)) MB"
+                         : downloaded ? "已下载 \(mb(size)) MB"
+                         : "未下载")
+                        .font(.footnote)
+                        .foregroundStyle(inUse ? .green : .secondary)
+                }
+                Spacer()
+                if isDownloading {
+                    ProgressView()
+                } else if !downloaded {
+                    Button("下载") {
+                        let endpoint = DownloadEndpoint(rawValue: endpointRaw) ?? .mirror
+                        Task { await captions.downloadModel(model, endpoint: endpoint) }
+                    }.buttonStyle(.bordered)
+                } else if !inUse {
+                    Button("切换使用") {
+                        modelRaw = model.rawValue
+                        retryModel(force: true)
+                    }.buttonStyle(.borderedProminent)
+                }
+                if downloaded && !inUse && !isDownloading {
+                    Button(role: .destructive) {
+                        modelToDelete = model
+                    } label: { Image(systemName: "trash") }
+                }
+            }
+            if inUse && downloaded {
+                Text("使用中，如需删除请先切换到其他模型")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     // MARK: - 设置
 
     private var settings: some View {
@@ -712,14 +762,18 @@ struct ContentView: View {
                         Slider(value: $captionDelay, in: -2...2, step: 0.25)
                         Text(String(format: "%+.2gs", captionDelay)).monospacedDigit() }
                 }
-                Section("模型（切换后重新下载/加载）") {
-                    Picker("Whisper 模型", selection: $modelRaw) {
-                        ForEach(WhisperModel.allCases) { Text($0.label).tag($0.rawValue) }
-                    }
+                Section("模型管理") {
                     Picker("下载源", selection: $endpointRaw) {
                         ForEach(DownloadEndpoint.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
-                    modelCard
+                    ForEach(WhisperModel.allCases) { model in
+                        modelRow(model)
+                    }
+                    if case .downloading = captions.modelState {
+                        modelCard
+                    }
+                    Text("已下载模型保存在本机，启动直接加载不重复下载；删除可释放空间，使用中的模型需先切换到其他模型才能删除。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("调试") {
                     Toggle("调试模式（日志+参考字幕对照）", isOn: $debugMode)
@@ -734,6 +788,25 @@ struct ContentView: View {
                     }
                 }
             }
+            .onAppear { captions.refreshModelSizes() }
+            .alert("删除模型？", isPresented: Binding(
+                get: { modelToDelete != nil },
+                set: { if !$0 { modelToDelete = nil } })) {
+                Button("取消", role: .cancel) { modelToDelete = nil }
+                Button("删除", role: .destructive) {
+                    if let m = modelToDelete, let freed = captions.deleteModel(m) {
+                        modelNotice = "已删除 \(m.shortName)，释放约 \(mb(freed)) MB"
+                    }
+                    modelToDelete = nil
+                }
+            } message: {
+                Text("删除 \(modelToDelete?.shortName ?? "") 的本地文件释放空间，之后使用需重新下载。")
+            }
+            .alert("模型管理", isPresented: Binding(
+                get: { modelNotice != nil },
+                set: { if !$0 { modelNotice = nil } })) {
+                Button("好") { modelNotice = nil }
+            } message: { Text(modelNotice ?? "") }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { showSettings = false; applySettings(); retryModel() } }

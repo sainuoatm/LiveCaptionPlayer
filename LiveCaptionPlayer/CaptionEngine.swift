@@ -96,6 +96,23 @@ enum WhisperModel: String, CaseIterable, Identifiable {
     /// large-v3-turbo 量化版（官方仓库最小的 turbo 变体，约 646MB）
     case largeV3Turbo = "openai_whisper-large-v3-v20240930_turbo_632MB"
     var id: String { rawValue }
+    var shortName: String {
+        switch self {
+        case .tiny: return "tiny"
+        case .base: return "base"
+        case .small: return "small"
+        case .largeV3Turbo: return "large-v3-turbo"
+        }
+    }
+    /// 已知约总大小（MB），下载回调不给字节数时估算进度显示
+    var approxMB: Double {
+        switch self {
+        case .tiny: return 75
+        case .base: return 145
+        case .small: return 465
+        case .largeV3Turbo: return 646
+        }
+    }
     var label: String {
         switch self {
         case .tiny: return "tiny（最快，约75MB）"
@@ -120,7 +137,7 @@ enum DownloadEndpoint: String, CaseIterable, Identifiable {
 
 enum ModelState: Equatable {
     case idle
-    case downloading(fraction: Double, downloaded: Int64, total: Int64)
+    case downloading(model: WhisperModel, fraction: Double, downloaded: Int64, total: Int64)
     case loading(local: Bool)
     case ready
     case failed(message: String, detail: String)
@@ -131,11 +148,15 @@ final class CaptionEngine: ObservableObject {
     @Published var lines: [CaptionLine] = []
     @Published var debugLog: [DebugEntry] = []
     @Published var modelState: ModelState = .idle
+    /// 已下载模型管理：每个模型本地占用字节（0=未下载），刷新后更新
+    @Published private(set) var modelSizes: [WhisperModel: Int64] = [:]
+    /// 当前已加载使用的模型（模型管理页标注「使用中」）
+    @Published private(set) var activeModel: WhisperModel?
     var isReady: Bool { modelState == .ready }
     var status: String {
         switch modelState {
         case .idle: return "模型未下载"
-        case .downloading(let f, _, _): return "正在下载模型 \(Int(f * 100))%…"
+        case .downloading(_, let f, _, _): return "正在下载模型 \(Int(f * 100))%…"
         case .loading(let local): return local ? "正在加载本地模型…" : "正在加载模型…"
         case .ready: return "模型就绪"
         case .failed(let m, _): return m
@@ -222,14 +243,22 @@ final class CaptionEngine: ObservableObject {
     private var lastRealtimeText: String?
     private var lastPrefetchText: String?
 
+    /// 模型下载持久目录（Application Support，不会被系统像 Caches 那样清理）
+    private static var downloadBase: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory,
+                                 in: .userDomainMask).first?
+            .appendingPathComponent("WhisperModels")
+    }
+
     func loadModel(_ model: WhisperModel, endpoint: DownloadEndpoint = .mirror, force: Bool = false) async {
         if case .downloading = modelState { return }
         if case .loading = modelState { return }
         guard force || loadedModel != model || whisper == nil else { return }
         // 本地已有完整模型：直接本地加载，跳过联网检查/下载
-        // （旧实现每次启动都走 WhisperKit.download，本地已下载也显示
-        // 「正在连接下载服务器…」）
-        if let local = Self.localModelFolder(for: model) {
+        let check = Self.localModelCheck(for: model)
+        addSystemLog(key: "model-check-\(model.rawValue)-\(check.found != nil)",
+                     message: "[本地模型检查 \(model.shortName)：\(check.detail)]")
+        if let local = check.found {
             modelState = .loading(local: true)
             do {
                 whisper = try await WhisperKit(WhisperKitConfig(
@@ -239,32 +268,28 @@ final class CaptionEngine: ObservableObject {
                     download: false
                 ))
                 loadedModel = model
+                activeModel = model
                 modelState = .ready
+                refreshModelSizes()
                 startWorkerIfNeeded()
                 return
             } catch {
-                // 本地文件损坏：清掉记录，落到下面重新下载
+                // 本地加载失败（文件损坏/tokenizer 缺失等）：记原因后重新下载
+                addSystemLog(key: "model-local-load-fail-\(model.rawValue)",
+                             message: "[本地模型加载失败 \(model.shortName)，重新下载。原因：\(error)]")
                 UserDefaults.standard.removeObject(forKey: Self.folderKey(model))
                 whisper = nil
                 loadedModel = nil
             }
         }
-        modelState = .downloading(fraction: 0, downloaded: 0, total: 0)
+        guard await downloadModel(model, endpoint: endpoint) != nil else { return }
+        guard let folder = Self.localModelCheck(for: model).found else {
+            modelState = .failed(message: "模型下载完成但本地文件不完整，请重试",
+                                  detail: "download finished but folder incomplete")
+            return
+        }
+        modelState = .loading(local: false)
         do {
-            let folder = try await WhisperKit.download(
-                variant: model.rawValue,
-                endpoint: endpoint.url
-            ) { [weak self] progress in
-                let fraction = progress.fractionCompleted
-                let done = progress.completedUnitCount
-                let total = progress.totalUnitCount
-                Task { @MainActor in
-                    guard let self, case .downloading = self.modelState else { return }
-                    self.modelState = .downloading(fraction: fraction, downloaded: done, total: total)
-                }
-            }
-            UserDefaults.standard.set(folder.path, forKey: Self.folderKey(model))
-            modelState = .loading(local: false)
             whisper = try await WhisperKit(WhisperKitConfig(
                 model: model.rawValue,
                 modelEndpoint: endpoint.url,
@@ -272,7 +297,9 @@ final class CaptionEngine: ObservableObject {
                 download: false
             ))
             loadedModel = model
+            activeModel = model
             modelState = .ready
+            refreshModelSizes()
             startWorkerIfNeeded()
         } catch {
             whisper = nil
@@ -282,43 +309,148 @@ final class CaptionEngine: ObservableObject {
         }
     }
 
+    /// 仅下载模型到本地（不切换使用）；已下载直接返回目录。
+    /// 进度经 modelState.downloading 发布，回调不给字节数时按已知大小估算。
+    @discardableResult
+    func downloadModel(_ model: WhisperModel, endpoint: DownloadEndpoint) async -> URL? {
+        if let local = Self.localModelCheck(for: model).found {
+            refreshModelSizes()
+            return local
+        }
+        if case .downloading = modelState { return nil }
+        let wasReady = isReady
+        modelState = .downloading(model: model, fraction: 0, downloaded: 0, total: 0)
+        do {
+            let folder = try await WhisperKit.download(
+                variant: model.rawValue,
+                downloadBase: Self.downloadBase,
+                endpoint: endpoint.url
+            ) { [weak self] progress in
+                let fraction = min(max(progress.fractionCompleted, 0), 1)
+                var done = progress.completedUnitCount
+                var total = progress.totalUnitCount
+                // 回调常只给百分比、字节数为 0：按已知模型大小估算，绝不显示 0/0
+                if total <= 0 {
+                    total = Int64(model.approxMB * 1_000_000)
+                    done = Int64(Double(total) * fraction)
+                }
+                Task { @MainActor in
+                    guard let self, case .downloading = self.modelState else { return }
+                    self.modelState = .downloading(model: model, fraction: fraction,
+                                                   downloaded: done, total: total)
+                }
+            }
+            UserDefaults.standard.set(folder.path, forKey: Self.folderKey(model))
+            refreshModelSizes()
+            // 下载的是非当前模型时恢复就绪状态，不打断正在用的字幕
+            modelState = wasReady ? .ready : .idle
+            return folder
+        } catch {
+            modelState = wasReady ? .ready
+                : .failed(message: Self.friendlyMessage(for: error),
+                          detail: String(describing: error))
+            return nil
+        }
+    }
+
+    /// 刷新各模型本地占用（设置页模型管理用）
+    func refreshModelSizes() {
+        var sizes: [WhisperModel: Int64] = [:]
+        for model in WhisperModel.allCases {
+            if let folder = Self.localModelCheck(for: model).found {
+                sizes[model] = Self.directorySize(folder)
+            }
+        }
+        modelSizes = sizes
+    }
+
+    /// 删除已下载模型释放空间。使用中的模型不删（先切换到别的模型）。
+    /// 返回删除释放的字节数；使用中/未下载返回 nil。
+    @discardableResult
+    func deleteModel(_ model: WhisperModel) -> Int64? {
+        guard model != activeModel, model != loadedModel else { return nil }
+        guard let folder = Self.localModelCheck(for: model).found else { return nil }
+        let size = Self.directorySize(folder)
+        try? FileManager.default.removeItem(at: folder)
+        UserDefaults.standard.removeObject(forKey: Self.folderKey(model))
+        refreshModelSizes()
+        return size
+    }
+
     private static func folderKey(_ model: WhisperModel) -> String {
         "modelFolder.\(model.rawValue)"
     }
 
-    /// 本地模型目录是否完整：三个 CoreML 组件齐全才算下载完成
-    private static func isCompleteModelFolder(_ url: URL) -> Bool {
+    private static let requiredComponents = ["MelSpectrogram.mlmodelc",
+                                             "AudioEncoder.mlmodelc",
+                                             "TextDecoder.mlmodelc"]
+
+    /// 目录缺哪些组件（空=完整）
+    private static func missingComponents(_ url: URL) -> [String] {
         let fm = FileManager.default
-        let required = ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc",
-                        "TextDecoder.mlmodelc"]
-        return required.allSatisfy {
-            fm.fileExists(atPath: url.appendingPathComponent($0).path)
+        return requiredComponents.filter {
+            !fm.fileExists(atPath: url.appendingPathComponent($0).path)
         }
     }
 
-    /// 查找本地已下载的模型目录：先查上次下载记录的路径，
-    /// 再扫 WhisperKit 默认下载位置（Documents/huggingface/models/...）
-    private static func localModelFolder(for model: WhisperModel) -> URL? {
-        if let path = UserDefaults.standard.string(forKey: folderKey(model)) {
-            let url = URL(fileURLWithPath: path)
-            if isCompleteModelFolder(url) { return url }
-        }
+    private static func directorySize(_ url: URL) -> Int64 {
         let fm = FileManager.default
-        let bases: [URL] = [
-            fm.urls(for: .documentDirectory, in: .userDomainMask).first,
-            fm.urls(for: .cachesDirectory, in: .userDomainMask).first,
-            fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-        ].compactMap { $0 }
+        guard let en = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in en {
+            total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        return total
+    }
+
+    /// 查找本地已下载模型：记录路径 → 持久下载目录 → 各容器 huggingface
+    /// 目录递归找同名变体目录（WhisperKit 默认下到
+    /// Caches/huggingface/hub/models--argmaxinc--whisperkit-coreml/snapshots/<hash>/<variant>，
+    /// 旧检查只扫 huggingface/models 固定路径，扫不到误判未下载导致重复下载）。
+    /// 返回找到的完整目录与检查详情（供调试日志）。
+    private static func localModelCheck(for model: WhisperModel) -> (found: URL?, detail: String) {
+        let fm = FileManager.default
+        var notes: [String] = []
+        func consider(_ url: URL, _ origin: String) -> URL? {
+            guard fm.fileExists(atPath: url.path) else { return nil }
+            let missing = missingComponents(url)
+            if missing.isEmpty {
+                UserDefaults.standard.set(url.path, forKey: folderKey(model))
+                notes.append("\(origin) 完整：\(url.path)")
+                return url
+            }
+            notes.append("\(origin) 缺 \(missing.joined(separator: ","))：\(url.path)")
+            return nil
+        }
+        if let path = UserDefaults.standard.string(forKey: folderKey(model)),
+           let hit = consider(URL(fileURLWithPath: path), "记录路径") {
+            return (hit, notes.joined(separator: "；"))
+        }
+        let bases: [URL] = [downloadBase,
+                            fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+                            fm.urls(for: .documentDirectory, in: .userDomainMask).first,
+                            fm.urls(for: .cachesDirectory, in: .userDomainMask).first]
+            .compactMap { $0 }
         for base in bases {
-            let candidate = base
-                .appendingPathComponent("huggingface/models/argmaxinc/whisperkit-coreml")
-                .appendingPathComponent(model.rawValue)
-            if isCompleteModelFolder(candidate) {
-                UserDefaults.standard.set(candidate.path, forKey: folderKey(model))
-                return candidate
+            // 递归找名为变体名的目录（深度有限，huggingface 布局约 5 层）
+            let roots = [base, base.appendingPathComponent("huggingface")]
+            for root in roots {
+                guard let en = fm.enumerator(at: root,
+                                             includingPropertiesForKeys: [.isDirectoryKey],
+                                             options: [.skipsHiddenFiles]) else { continue }
+                for case let item as URL in en {
+                    let depth = item.pathComponents.count - root.pathComponents.count
+                    if depth > 6 { en.skipDescendants(); continue }
+                    guard item.lastPathComponent == model.rawValue else { continue }
+                    if let hit = consider(item, "扫描") {
+                        return (hit, notes.joined(separator: "；"))
+                    }
+                    en.skipDescendants()
+                }
             }
         }
-        return nil
+        if notes.isEmpty { notes.append("未找到本地目录") }
+        return (nil, notes.joined(separator: "；"))
     }
 
     private static func friendlyMessage(for error: Error) -> String {
