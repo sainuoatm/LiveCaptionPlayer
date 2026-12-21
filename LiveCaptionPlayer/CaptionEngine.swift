@@ -101,6 +101,9 @@ enum WhisperModel: String, CaseIterable, Identifiable {
     case small = "openai_whisper-small"
     /// large-v3-turbo 量化版（官方仓库最小的 turbo 变体，约 646MB）
     case largeV3Turbo = "openai_whisper-large-v3-v20240930_turbo_632MB"
+    /// kotoba-whisper v2.2 日语专用（large-v3 蒸馏+ReazonSpeech 训练，
+    /// 社区 CoreML 版 yslinear/kotoba-whisper-v2.2-coreml，约 1.5GB）
+    case kotoba = "kotoba-tech_kotoba-whisper-v2.2"
     var id: String { rawValue }
     var shortName: String {
         switch self {
@@ -108,6 +111,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .base: return "base"
         case .small: return "small"
         case .largeV3Turbo: return "large-v3-turbo"
+        case .kotoba: return "kotoba-whisper"
         }
     }
     /// 已知约总大小（MB），下载回调不给字节数时估算进度显示
@@ -117,6 +121,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .base: return 145
         case .small: return 465
         case .largeV3Turbo: return 646
+        case .kotoba: return 1533
         }
     }
     var label: String {
@@ -125,6 +130,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .base: return "base（均衡，约145MB）"
         case .small: return "small（默认，约465MB）"
         case .largeV3Turbo: return "large-v3-turbo（更准更耗电，约650MB）"
+        case .kotoba: return "kotoba-whisper 日语专用（约1.5GB）"
         }
     }
 }
@@ -271,6 +277,7 @@ final class CaptionEngine: ObservableObject {
                     model: model.rawValue,
                     modelEndpoint: endpoint.url,
                     modelFolder: local.path,
+                    tokenizerFolder: model == .kotoba ? local : nil,
                     download: false
                 ))
                 loadedModel = model
@@ -300,6 +307,7 @@ final class CaptionEngine: ObservableObject {
                 model: model.rawValue,
                 modelEndpoint: endpoint.url,
                 modelFolder: folder.path,
+                tokenizerFolder: model == .kotoba ? folder : nil,
                 download: false
             ))
             loadedModel = model
@@ -326,6 +334,16 @@ final class CaptionEngine: ObservableObject {
         if case .downloading = modelState { return nil }
         let wasReady = isReady
         modelState = .downloading(model: model, fraction: 0, downloaded: 0, total: 0)
+        // kotoba 在自定义仓库，WhisperKit.download 只下官方仓库，手动逐文件下载
+        if model == .kotoba {
+            let folder = await downloadKotoba(endpoint: endpoint)
+            if folder != nil { refreshModelSizes() }
+            modelState = folder != nil ? (wasReady ? .ready : .idle)
+                : (wasReady ? .ready
+                   : .failed(message: "kotoba 模型下载失败，请检查网络后重试",
+                             detail: "kotoba manual download failed"))
+            return folder
+        }
         do {
             let folder = try await WhisperKit.download(
                 variant: model.rawValue,
@@ -356,6 +374,101 @@ final class CaptionEngine: ObservableObject {
                 : .failed(message: Self.friendlyMessage(for: error),
                           detail: String(describing: error))
             return nil
+        }
+    }
+
+
+    /// kotoba-whisper 手动下载：仓库文件清单逐个下到持久目录，
+    /// 进度按总字节；tokenizer 文件一并下到模型目录（tokenizerFolder）。
+    private func downloadKotoba(endpoint: DownloadEndpoint) async -> URL? {
+        guard let base = Self.downloadBase else { return nil }
+        let folder = base.appendingPathComponent(WhisperModel.kotoba.rawValue)
+        // (仓库, 仓库内路径, 字节数, 落盘相对路径)
+        let repo = "yslinear/kotoba-whisper-v2.2-coreml"
+        let prefix = "kotoba-tech_kotoba-whisper-v2.2/"
+        var files: [(String, String, Int64, String)] = [
+            ("AudioEncoder.mlcomputeplan.json", 3780937),
+            ("AudioEncoder.mlmodelc/analytics/coremldata.bin", 243),
+            ("AudioEncoder.mlmodelc/coremldata.bin", 409),
+            ("AudioEncoder.mlmodelc/metadata.json", 1923),
+            ("AudioEncoder.mlmodelc/model.mil", 9747080),
+            ("AudioEncoder.mlmodelc/weights/weight.bin", 1273974400),
+            ("MelSpectrogram.mlcomputeplan.json", 4000),
+            ("MelSpectrogram.mlmodelc/analytics/coremldata.bin", 243),
+            ("MelSpectrogram.mlmodelc/coremldata.bin", 390),
+            ("MelSpectrogram.mlmodelc/metadata.json", 1949),
+            ("MelSpectrogram.mlmodelc/model.mil", 10144),
+            ("MelSpectrogram.mlmodelc/weights/weight.bin", 373376),
+            ("TextDecoder.mlcomputeplan.json", 18073),
+            ("TextDecoder.mlmodelc/analytics/coremldata.bin", 243),
+            ("TextDecoder.mlmodelc/coremldata.bin", 654),
+            ("TextDecoder.mlmodelc/metadata.json", 4483),
+            ("TextDecoder.mlmodelc/model.mil", 65435),
+            ("TextDecoder.mlmodelc/weights/weight.bin", 238986036),
+        ].map { (repo, prefix + $0.0, Int64($0.1), $0.0) }
+        let tokRepo = "kotoba-tech/kotoba-whisper-v2.2"
+        files += [
+            ("tokenizer.json", 3931381), ("tokenizer_config.json", 282863),
+            ("vocab.json", 835528), ("merges.txt", 493869),
+            ("special_tokens_map.json", 2186), ("added_tokens.json", 34648),
+            ("normalizer.json", 52666), ("generation_config.json", 3898),
+            ("config.json", 1499), ("preprocessor_config.json", 340),
+        ].map { (tokRepo, $0.0, Int64($0.1), $0.0) }
+        let total = files.reduce(Int64(0)) { $0 + $1.2 }
+        var done: Int64 = 0
+        let fm = FileManager.default
+        for (repoName, path, size, rel) in files {
+            let dest = folder.appendingPathComponent(rel)
+            // 已下完整的文件跳过（断点续下）
+            if let attrs = try? fm.attributesOfItem(atPath: dest.path),
+               (attrs[.size] as? NSNumber)?.int64Value == size {
+                done += size
+                continue
+            }
+            guard let url = URL(string: "\(endpoint.url)/\(repoName)/resolve/main/\(path)") else { return nil }
+            do {
+                try fm.createDirectory(at: dest.deletingLastPathComponent(),
+                                       withIntermediateDirectories: true)
+                let baseDone = done
+                let tmp = try await Self.downloadFile(url) { written in
+                    Task { @MainActor in
+                        guard case .downloading = self.modelState else { return }
+                        let d = baseDone + written
+                        self.modelState = .downloading(
+                            model: .kotoba,
+                            fraction: Double(d) / Double(total),
+                            downloaded: d, total: total)
+                    }
+                }
+                try? fm.removeItem(at: dest)
+                try fm.moveItem(at: tmp, to: dest)
+            } catch {
+                addSystemLog(key: "kotoba-dl-fail-\(rel)",
+                             message: "[kotoba 下载失败 \(rel)：\(error)]")
+                return nil
+            }
+            done += size
+            modelState = .downloading(model: .kotoba,
+                                      fraction: Double(done) / Double(total),
+                                      downloaded: done, total: total)
+        }
+        guard Self.missingComponents(folder).isEmpty else { return nil }
+        UserDefaults.standard.set(folder.path, forKey: Self.folderKey(.kotoba))
+        return folder
+    }
+
+    /// 单文件下载（带已写字节回调），返回临时文件 URL
+    private nonisolated static func downloadFile(
+        _ url: URL, onProgress: @escaping @Sendable (Int64) -> Void
+    ) async throws -> URL {
+        try await withCheckedThrowingContinuation { cont in
+            let delegate = FileDownloadDelegate(onProgress: onProgress) { result in
+                cont.resume(with: result)
+            }
+            let session = URLSession(configuration: .default, delegate: delegate,
+                                     delegateQueue: nil)
+            delegate.session = session
+            session.downloadTask(with: url).resume()
         }
     }
 
@@ -1379,9 +1492,9 @@ final class CaptionEngine: ObservableObject {
         }
         let options = DecodingOptions(
             task: .transcribe,
-            language: language.code,
+            language: loadedModel == .kotoba ? "ja" : language.code,
             temperatureFallbackCount: 0,
-            detectLanguage: language == .auto,
+            detectLanguage: loadedModel != .kotoba && language == .auto,
             skipSpecialTokens: true,
             withoutTimestamps: false, // 需要 segment 时间戳；标记靠 skipSpecialTokens+正则剥离
             promptTokens: promptTokens
@@ -1424,9 +1537,14 @@ final class CaptionEngine: ObservableObject {
             }
             text = Self.stripInternalRepeat(text)
             guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return nil }
-            return SegmentResult(text: text,
-                                 start: Double(segment.start),
-                                 end: Double(segment.end))
+            // kotoba 等蒸馏模型无词级/segment 时间戳（起止为 0 或无效）：
+            // 用窗口起止推算，保证上屏/淡出逻辑不坏
+            let segStart = Double(segment.start), segEnd = Double(segment.end)
+            let chunkSeconds = Double(chunk.count) / Double(sampleRate)
+            if segEnd > segStart, segStart >= 0, segEnd <= chunkSeconds + 1 {
+                return SegmentResult(text: text, start: segStart, end: segEnd)
+            }
+            return SegmentResult(text: text, start: 0, end: chunkSeconds)
         }
         if cleaned.isEmpty {
             // 因静音被丢弃的不走整段兜底，否则幻听又被捞回来
@@ -1539,5 +1657,46 @@ final class CaptionEngine: ObservableObject {
             return true
         }
         return false
+    }
+}
+
+/// URLSession 下载代理：报已写字节，完成后把临时文件挪到稳定位置再回调
+private final class FileDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+    var session: URLSession?
+    private let onProgress: @Sendable (Int64) -> Void
+    private let completion: @Sendable (Result<URL, Error>) -> Void
+    private var finished = false
+    init(onProgress: @escaping @Sendable (Int64) -> Void,
+         completion: @escaping @Sendable (Result<URL, Error>) -> Void) {
+        self.onProgress = onProgress
+        self.completion = completion
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        onProgress(totalBytesWritten)
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+            finish(.failure(NSError(domain: "kotoba-download", code: http.statusCode)))
+            return
+        }
+        let stable = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kotoba-\(UUID().uuidString)")
+        do {
+            try FileManager.default.moveItem(at: location, to: stable)
+            finish(.success(stable))
+        } catch { finish(.failure(error)) }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error { finish(.failure(error)) }
+    }
+    private func finish(_ result: Result<URL, Error>) {
+        guard !finished else { return }
+        finished = true
+        session?.finishTasksAndInvalidate()
+        completion(result)
     }
 }
