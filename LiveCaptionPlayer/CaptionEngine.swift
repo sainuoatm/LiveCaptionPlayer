@@ -144,6 +144,13 @@ final class CaptionEngine: ObservableObject {
     @Published private(set) var timeline: [TimedCaption] = []
     private var prefetchTask: Task<Void, Never>?
     private var prefetchAsset: AVURLAsset?
+    /// 预识别专用 URL/请求头：每次读取都新建独立 AVURLAsset，
+    /// 不能与 AVPlayerItem 共用同一资产（Reader 读正在播放的资产会失败）
+    private var prefetchURL: URL?
+    private var prefetchOptions: [String: Any] = [:]
+    private var lastPrefetchURLString: String?
+    /// 系统提示去重：同类只记一次（换视频时清空）
+    private var systemLogKeys = Set<String>()
     private var prefetchFrom: Double = 0
     private var coveredUntil: Double = 0
     private var prefetchFailed = false
@@ -152,8 +159,8 @@ final class CaptionEngine: ObservableObject {
     private var shownTimelineId: UUID?
 
     private let sampleRate = 16000
-    private var windowSamples: Int { sampleRate * 3 }      // 3 秒窗口（v0.1.4 缩小降延迟）
-    private var overlapSamples: Int { sampleRate }          // 1 秒重叠，每 2 秒步进推理
+    private var windowSamples: Int { sampleRate * 4 }      // 4 秒窗口（v0.1.5 恢复，3 秒误听明显增多）
+    private var overlapSamples: Int { sampleRate * 2 }      // 2 秒重叠，每 2 秒步进推理
 
     func loadModel(_ model: WhisperModel, endpoint: DownloadEndpoint = .mirror, force: Bool = false) async {
         if case .downloading = modelState { return }
@@ -230,6 +237,12 @@ final class CaptionEngine: ObservableObject {
     /// 播放/seek 后调用：从 from 处提前识别 prefetchAhead 秒
     func startPrefetch(asset: AVURLAsset, from: Double) {
         prefetchAsset = asset
+        prefetchURL = asset.url
+        prefetchOptions = asset.options
+        if lastPrefetchURLString != asset.url.absoluteString {
+            lastPrefetchURLString = asset.url.absoluteString
+            systemLogKeys.removeAll()
+        }
         prefetchFrom = from
         coveredUntil = from
         prefetchFailed = false
@@ -251,7 +264,7 @@ final class CaptionEngine: ObservableObject {
     private func prefetchLoop() async {
         while !Task.isCancelled {
             guard prefetchEnabled, !prefetchFailed, !prefetchFinished,
-                  let asset = prefetchAsset else { return }
+                  prefetchURL != nil else { return }
             guard isReady, enabled else {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
@@ -265,7 +278,11 @@ final class CaptionEngine: ObservableObject {
             let segStart = coveredUntil
             let segEnd = segStart + 10
             do {
-                let samples = try await Self.readAudio(asset: asset, from: segStart, to: segEnd)
+                guard let url = prefetchURL else { return }
+                let (samples, path) = try await Self.readAudio(
+                    url: url, options: prefetchOptions, from: segStart, to: segEnd)
+                addSystemLog(key: "prefetch-path",
+                             message: "[预识别已启用：\(path)]")
                 if Task.isCancelled { return }
                 if samples.count < sampleRate / 2 {
                     prefetchFinished = true
@@ -280,13 +297,14 @@ final class CaptionEngine: ObservableObject {
                     let chunk = Array(samples[startIdx..<endIdx])
                     if let (text, infer) = await transcribeChunk(chunk) {
                         let entry = TimedCaption(start: segStart + offset,
-                                                 end: segStart + offset + 3,
+                                                 end: segStart + offset + 4,
                                                  original: text, translated: nil,
                                                  inferSeconds: infer)
-                        if timeline.last?.original != text,
-                           !(timeline.last?.original.contains(text) ?? false) {
-                            timeline.append(entry)
+                        let dup = timeline.suffix(3).contains {
+                            abs($0.start - entry.start) <= 4
+                                && Self.isSimilar($0.original, text)
                         }
+                        if !dup { timeline.append(entry) }
                     }
                     offset += 2
                 }
@@ -294,20 +312,83 @@ final class CaptionEngine: ObservableObject {
                 if segSeconds < 9 { prefetchFinished = true }
             } catch {
                 prefetchFailed = true
-                debugLog.append(DebugEntry(
-                    id: UUID(), videoTime: videoTimeProvider(),
-                    original: "[预识别不可用（该流不支持提前读音频），退回实时识别]",
-                    translated: nil, inferSeconds: 0, source: "系统"))
+                addSystemLog(key: "prefetch-failed",
+                             message: "[预识别不可用，退回实时识别。原因：\(error.localizedDescription)]")
                 return
             }
         }
     }
 
-    /// 用 AVAssetReader 按时间范围读音频轨，转 16kHz 单声道 Float32
-    private nonisolated static func readAudio(asset: AVURLAsset,
-                                              from: Double, to: Double) async throws -> [Float] {
+    /// 提前读音频：先用独立 AVURLAsset + AVAssetReader 直读，
+    /// 失败再用 AVAssetExportSession 导出该时间段音频后本地读取。
+    /// 返回 16kHz 单声道 Float32 采样与实际走的路径说明。
+    private nonisolated static func readAudio(url: URL, options: [String: Any],
+                                              from: Double, to: Double)
+        async throws -> (samples: [Float], path: String) {
+        // 关键：新建独立资产，不能复用 AVPlayerItem 正在播放的资产
+        let asset = AVURLAsset(url: url, options: options)
+        let duration = try await asset.load(.duration).seconds
+        let isReadable = try await asset.load(.isReadable)
+        let isExportable = try await asset.load(.isExportable)
+        let end = duration.isFinite && duration > 0 ? min(to, duration) : to
+        guard end > from else { return ([], "已到片尾") }
+        var readerError: Error?
+        if isReadable {
+            do {
+                let samples = try await readWithReader(asset: asset, from: from, to: end)
+                if !samples.isEmpty {
+                    return (samples, "AVAssetReader 独立资产直读")
+                }
+                readerError = NSError(domain: "prefetch", code: 10, userInfo: [
+                    NSLocalizedDescriptionKey: "AVAssetReader 读到 0 个采样"])
+            } catch {
+                readerError = error
+            }
+        } else {
+            readerError = NSError(domain: "prefetch", code: 11, userInfo: [
+                NSLocalizedDescriptionKey: "资产 isReadable=false（如 HLS 流）"])
+        }
+        // 兜底：导出该时间段音频到临时文件，再本地读取
+        guard isExportable else {
+            throw NSError(domain: "prefetch", code: 12, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "直读失败（\(readerError?.localizedDescription ?? "未知")），且资产 isExportable=false 无法导出兜底"])
+        }
+        do {
+            let samples = try await exportAndRead(asset: asset, from: from, to: end)
+            return (samples, "AVAssetExportSession 导出时间段音频后读取（直读失败：\(readerError?.localizedDescription ?? "未知")）")
+        } catch {
+            throw NSError(domain: "prefetch", code: 13, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "直读失败（\(readerError?.localizedDescription ?? "未知")）；导出兜底也失败（\(error.localizedDescription)）"])
+        }
+    }
+
+    /// AVAssetReader 按时间范围读音频轨，转 16kHz 单声道 Float32。
+    /// Float32 输出设置被拒时退回 Int16 设置再转换。
+    private nonisolated static func readWithReader(asset: AVURLAsset,
+                                                   from: Double, to: Double) async throws -> [Float] {
         let tracks = try await asset.loadTracks(withMediaType: .audio)
-        guard let track = tracks.first else { throw NSError(domain: "prefetch", code: 1) }
+        guard let track = tracks.first else {
+            throw NSError(domain: "prefetch", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "资产没有音频轨"])
+        }
+        var lastError: Error?
+        for useFloat in [true, false] {
+            do {
+                return try readWithReader(asset: asset, track: track,
+                                          from: from, to: to, useFloat: useFloat)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? NSError(domain: "prefetch", code: 2, userInfo: [
+            NSLocalizedDescriptionKey: "AVAssetReader 未知失败"])
+    }
+
+    private nonisolated static func readWithReader(asset: AVURLAsset, track: AVAssetTrack,
+                                                   from: Double, to: Double,
+                                                   useFloat: Bool) throws -> [Float] {
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(
             start: CMTime(seconds: from, preferredTimescale: 600),
@@ -316,16 +397,21 @@ final class CaptionEngine: ObservableObject {
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: 16000,
             AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMBitDepthKey: useFloat ? 32 : 16,
+            AVLinearPCMIsFloatKey: useFloat,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false,
         ])
         output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else { throw NSError(domain: "prefetch", code: 2) }
+        guard reader.canAdd(output) else {
+            throw NSError(domain: "prefetch", code: 3, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "reader.canAdd(output)=false（\(useFloat ? "Float32" : "Int16") 输出设置被拒）"])
+        }
         reader.add(output)
         guard reader.startReading() else {
-            throw reader.error ?? NSError(domain: "prefetch", code: 3)
+            throw reader.error ?? NSError(domain: "prefetch", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "reader.startReading()=false 且无 error"])
         }
         var samples: [Float] = []
         while reader.status == .reading {
@@ -337,17 +423,54 @@ final class CaptionEngine: ObservableObject {
                                                totalLengthOut: &length,
                                                dataPointerOut: &pointer) == noErr,
                    let pointer, length > 0 {
-                    let count = length / MemoryLayout<Float>.size
-                    pointer.withMemoryRebound(to: Float.self, capacity: count) { floats in
-                        samples.append(contentsOf: UnsafeBufferPointer(start: floats, count: count))
+                    if useFloat {
+                        let count = length / MemoryLayout<Float>.size
+                        pointer.withMemoryRebound(to: Float.self, capacity: count) { floats in
+                            samples.append(contentsOf: UnsafeBufferPointer(start: floats, count: count))
+                        }
+                    } else {
+                        let count = length / MemoryLayout<Int16>.size
+                        pointer.withMemoryRebound(to: Int16.self, capacity: count) { ints in
+                            for i in 0..<count { samples.append(Float(ints[i]) / 32768) }
+                        }
                     }
                 }
             }
         }
         if reader.status == .failed {
-            throw reader.error ?? NSError(domain: "prefetch", code: 4)
+            throw reader.error ?? NSError(domain: "prefetch", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: "reader.status=.failed 且无 error"])
         }
         return samples
+    }
+
+    /// 兜底：AVAssetExportSession 导出 [from,to] 音频为临时 m4a，再本地读取
+    private nonisolated static func exportAndRead(asset: AVURLAsset,
+                                                  from: Double, to: Double) async throws -> [Float] {
+        guard let session = AVAssetExportSession(
+            asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            throw NSError(domain: "prefetch", code: 20, userInfo: [
+                NSLocalizedDescriptionKey: "无法创建 AVAssetExportSession（AppleM4A 预设）"])
+        }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prefetch-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        session.outputURL = tmp
+        session.outputFileType = .m4a
+        session.timeRange = CMTimeRange(
+            start: CMTime(seconds: from, preferredTimescale: 600),
+            end: CMTime(seconds: to, preferredTimescale: 600))
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            session.exportAsynchronously { cont.resume() }
+        }
+        guard session.status == .completed else {
+            throw session.error ?? NSError(domain: "prefetch", code: 21, userInfo: [
+                NSLocalizedDescriptionKey: "导出 status=\(session.status.rawValue) 且无 error"])
+        }
+        let local = AVURLAsset(url: tmp)
+        let seconds = try await local.load(.duration).seconds
+        return try await readWithReader(asset: local, from: 0,
+                                        to: seconds.isFinite && seconds > 0 ? seconds : to - from)
     }
 
     /// 时间线命中则直接上屏，返回 true 表示当前由预识别覆盖
@@ -362,12 +485,11 @@ final class CaptionEngine: ObservableObject {
             lines = [CaptionLine(original: entry.original, translated: entry.translated,
                                  videoTime: entry.start, inferSeconds: entry.inferSeconds)]
             if loggedTimelineIds.insert(entry.id).inserted {
-                debugLog.append(DebugEntry(id: entry.id, videoTime: entry.start,
-                                           original: entry.original,
-                                           translated: entry.translated,
-                                           inferSeconds: entry.inferSeconds,
-                                           displayLatencyMs: 0, source: "预识别"))
-                if debugLog.count > 500 { debugLog.removeFirst(debugLog.count - 500) }
+                addDebug(DebugEntry(id: entry.id, videoTime: entry.start,
+                                    original: entry.original,
+                                    translated: entry.translated,
+                                    inferSeconds: entry.inferSeconds,
+                                    displayLatencyMs: 0, source: "预识别"))
             }
         } else if let translated = entry.translated, lines.first?.translated == nil {
             lines[0].translated = translated
@@ -408,11 +530,72 @@ final class CaptionEngine: ObservableObject {
         }
     }
 
-    func clearDebugLog() { debugLog = [] }
+    func clearDebugLog() {
+        debugLog = []
+        systemLogKeys.removeAll()
+    }
+
+    /// 日志统一入口：相同/高度相似文本且时间接近（±4 秒）只留一条；
+    /// 按视频时间排序插入，界面与导出顺序一致
+    private func addDebug(_ entry: DebugEntry) {
+        let dup = debugLog.contains {
+            $0.source != "系统" && entry.source != "系统"
+                && abs($0.videoTime - entry.videoTime) <= 4
+                && Self.isSimilar($0.original, entry.original)
+        }
+        guard !dup else { return }
+        let idx = debugLog.firstIndex { $0.videoTime > entry.videoTime } ?? debugLog.endIndex
+        debugLog.insert(entry, at: idx)
+        if debugLog.count > 500 { debugLog.removeFirst(debugLog.count - 500) }
+    }
+
+    /// 系统提示同类只记一次（换视频或清空日志后可再记）
+    private func addSystemLog(key: String, message: String) {
+        guard systemLogKeys.insert(key).inserted else { return }
+        addDebug(DebugEntry(id: UUID(), videoTime: videoTimeProvider(),
+                            original: message, translated: nil,
+                            inferSeconds: 0, source: "系统"))
+    }
+
+    /// 文本相似判定：去标点空格后相等/互含，或编辑距离相似度 > 0.8
+    static func isSimilar(_ a: String, _ b: String) -> Bool {
+        func norm(_ t: String) -> String {
+            String(t.unicodeScalars.filter {
+                !CharacterSet.punctuationCharacters.contains($0)
+                    && !CharacterSet.whitespacesAndNewlines.contains($0)
+                    && !CharacterSet.symbols.contains($0)
+            })
+        }
+        let x = norm(a), y = norm(b)
+        guard !x.isEmpty, !y.isEmpty else { return x == y }
+        if x == y || x.contains(y) || y.contains(x) { return true }
+        let longer = max(x.count, y.count)
+        guard longer > 0 else { return true }
+        // 长度差太大不可能高相似，省掉编辑距离计算
+        guard Double(abs(x.count - y.count)) / Double(longer) < 0.25 else { return false }
+        let dist = levenshtein(Array(x), Array(y))
+        return 1 - Double(dist) / Double(longer) > 0.8
+    }
+
+    private static func levenshtein(_ a: [Character], _ b: [Character]) -> Int {
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var prev = Array(0...b.count)
+        for i in 1...a.count {
+            var cur = [i] + Array(repeating: 0, count: b.count)
+            for j in 1...b.count {
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1,
+                             prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1))
+            }
+            prev = cur
+        }
+        return prev[b.count]
+    }
 
     var debugLogText: String {
         (["# LiveCaptionPlayer 调试日志（时间戳为语音在视频中的近似位置）"]
-            + debugLog.map(\.text)).joined(separator: "\n")
+            + debugLog.sorted { $0.videoTime < $1.videoTime }.map(\.text))
+            .joined(separator: "\n")
     }
 
     /// 去掉纯音乐段常见幻听：括号标注（音楽/エンディング/BGM 等）、重复短语
@@ -515,15 +698,15 @@ final class CaptionEngine: ObservableObject {
         var text = text0
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return }
-        let lastText = pending.last?.line.original ?? lines.last?.original
-        if lastText != text, !(lastText?.contains(text) ?? false) {
+        let recentTexts = (pending.suffix(2).map(\.line.original)
+                           + [lines.last?.original].compactMap { $0 })
+        if !recentTexts.contains(where: { Self.isSimilar($0, text) }) {
             let line = CaptionLine(original: text, translated: nil,
                                    videoTime: speechTime, inferSeconds: infer)
             pending.append((line, Date().addingTimeInterval(max(displayDelay, 0)), chunkEndWall))
-            debugLog.append(DebugEntry(id: line.id, videoTime: speechTime,
-                                       original: text, translated: nil,
-                                       inferSeconds: infer))
-            if debugLog.count > 500 { debugLog.removeFirst(debugLog.count - 500) }
+            addDebug(DebugEntry(id: line.id, videoTime: speechTime,
+                                original: text, translated: nil,
+                                inferSeconds: infer))
         }
         flushPending()
     }
