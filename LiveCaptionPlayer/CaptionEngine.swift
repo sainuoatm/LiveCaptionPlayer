@@ -384,38 +384,42 @@ final class CaptionEngine: ObservableObject {
         }
         let recognizer = await Task.detached(priority: .userInitiated) {
             () -> SherpaOnnxOfflineRecognizer? in
-            let modelConfig: SherpaOnnxOfflineModelConfig
             switch model {
             case .senseVoice:
-                modelConfig = sherpaOnnxOfflineModelConfig(
-                    tokens: folder.appendingPathComponent("tokens.txt").path,
-                    numThreads: 4,
-                    senseVoice: sherpaOnnxOfflineSenseVoiceModelConfig(
-                        model: folder.appendingPathComponent("model.int8.onnx").path,
-                        language: senseLang,
-                        useInverseTextNormalization: true))
+                var config = sherpaOnnxOfflineRecognizerConfig(
+                    featConfig: sherpaOnnxFeatureConfig(),
+                    modelConfig: sherpaOnnxOfflineModelConfig(
+                        tokens: folder.appendingPathComponent("tokens.txt").path,
+                        numThreads: 4,
+                        senseVoice: sherpaOnnxOfflineSenseVoiceModelConfig(
+                            model: folder.appendingPathComponent("model.int8.onnx").path,
+                            language: senseLang,
+                            useInverseTextNormalization: true)))
+                return SherpaOnnxOfflineRecognizer(config: &config)
             case .reazon:
-                modelConfig = sherpaOnnxOfflineModelConfig(
-                    tokens: folder.appendingPathComponent("tokens.txt").path,
-                    transducer: sherpaOnnxOfflineTransducerModelConfig(
-                        encoder: folder.appendingPathComponent("encoder-epoch-99-avg-1.int8.onnx").path,
-                        decoder: folder.appendingPathComponent("decoder-epoch-99-avg-1.onnx").path,
-                        joiner: folder.appendingPathComponent("joiner-epoch-99-avg-1.onnx").path),
-                    numThreads: 4)
+                var config = sherpaOnnxOfflineRecognizerConfig(
+                    featConfig: sherpaOnnxFeatureConfig(),
+                    modelConfig: sherpaOnnxOfflineModelConfig(
+                        tokens: folder.appendingPathComponent("tokens.txt").path,
+                        transducer: sherpaOnnxOfflineTransducerModelConfig(
+                            encoder: folder.appendingPathComponent("encoder-epoch-99-avg-1.int8.onnx").path,
+                            decoder: folder.appendingPathComponent("decoder-epoch-99-avg-1.onnx").path,
+                            joiner: folder.appendingPathComponent("joiner-epoch-99-avg-1.onnx").path),
+                        numThreads: 4))
+                return SherpaOnnxOfflineRecognizer(config: &config)
             default: // qwen3
-                modelConfig = sherpaOnnxOfflineModelConfig(
-                    tokens: "",
-                    numThreads: 4,
-                    qwen3Asr: sherpaOnnxOfflineQwen3ASRModelConfig(
-                        convFrontend: folder.appendingPathComponent("conv_frontend.onnx").path,
-                        encoder: folder.appendingPathComponent("encoder.int8.onnx").path,
-                        decoder: folder.appendingPathComponent("decoder.int8.onnx").path,
-                        tokenizer: folder.appendingPathComponent("tokenizer").path))
+                var config = sherpaOnnxOfflineRecognizerConfig(
+                    featConfig: sherpaOnnxFeatureConfig(),
+                    modelConfig: sherpaOnnxOfflineModelConfig(
+                        tokens: "",
+                        numThreads: 4,
+                        qwen3Asr: sherpaOnnxOfflineQwen3ASRModelConfig(
+                            convFrontend: folder.appendingPathComponent("conv_frontend.onnx").path,
+                            encoder: folder.appendingPathComponent("encoder.int8.onnx").path,
+                            decoder: folder.appendingPathComponent("decoder.int8.onnx").path,
+                            tokenizer: folder.appendingPathComponent("tokenizer").path)))
+                return SherpaOnnxOfflineRecognizer(config: &config)
             }
-            var config = sherpaOnnxOfflineRecognizerConfig(
-                featConfig: sherpaOnnxFeatureConfig(),
-                modelConfig: modelConfig)
-            return SherpaOnnxOfflineRecognizer(config: &config)
         }.value
         guard let recognizer else { return false }
         sherpa = recognizer
