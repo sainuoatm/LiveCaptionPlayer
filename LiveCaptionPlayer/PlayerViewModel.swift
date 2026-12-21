@@ -30,14 +30,23 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    func load(urlString: String) {
+    func load(urlString: String, headers: [String: String] = [:]) {
         guard let url = URL(string: urlString.trimmingCharacters(in: .whitespaces)),
               url.scheme == "http" || url.scheme == "https" else {
             errorMessage = "URL 无效，请输入 http/https 视频直链"
             return
         }
         errorMessage = nil
-        let item = AVPlayerItem(url: url)
+        let asset: AVURLAsset
+        if headers.isEmpty {
+            asset = AVURLAsset(url: url)
+        } else {
+            // 浏览器嗅探来的直链带 Referer/Cookie，避免站点 403
+            asset = AVURLAsset(url: url, options: [
+                "AVURLAssetHTTPHeaderFieldsKey": headers
+            ])
+        }
+        let item = AVPlayerItem(asset: asset)
         player.replaceCurrentItem(with: item)
         captions?.reset()
         Task { await tap.install(on: item) }

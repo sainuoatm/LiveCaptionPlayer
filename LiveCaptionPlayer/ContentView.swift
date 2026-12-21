@@ -11,6 +11,8 @@ struct ContentView: View {
     @StateObject private var vm = PlayerViewModel()
     @StateObject private var captions = CaptionEngine()
     @StateObject private var reference = ReferenceSubtitles()
+    @StateObject private var browser = BrowserViewModel()
+    @State private var selectedTab = 0
     @State private var urlText = ""
     @State private var history: [String] = UserDefaults.standard.stringArray(forKey: "urlHistory") ?? []
     @AppStorage("model") private var modelRaw = WhisperModel.small.rawValue
@@ -24,6 +26,7 @@ struct ContentView: View {
     @AppStorage("downloadEndpoint") private var endpointRaw = DownloadEndpoint.mirror.rawValue
     @AppStorage("keepCount") private var keepCount = 1
     @AppStorage("debugMode") private var debugMode = false
+    @AppStorage("hallucinationFilter") private var hallucinationFilter = true
     @State private var refOriginalURL = ReferenceSubtitles.artplayerOriginalURL
     @State private var refTranslatedURL = ReferenceSubtitles.artplayerTranslatedURL
     @State private var copiedLog = false
@@ -46,6 +49,17 @@ struct ContentView: View {
     }
 
     var body: some View {
+        TabView(selection: $selectedTab) {
+            playerTab
+                .tabItem { Label("播放器", systemImage: "play.rectangle.fill") }
+                .tag(0)
+            BrowserTabView(vm: browser)
+                .tabItem { Label("浏览器", systemImage: "safari.fill") }
+                .tag(1)
+        }
+    }
+
+    private var playerTab: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 videoArea(fullscreen: false)
@@ -91,6 +105,7 @@ struct ContentView: View {
                 }
             }
             .onChange(of: captionsOn) { _, _ in applySettings() }
+            .onChange(of: hallucinationFilter) { _, _ in applySettings() }
             .onChange(of: languageRaw) { _, _ in applySettings() }
             .onChange(of: captionDelay) { _, _ in applySettings() }
             .onChange(of: keepCount) { _, _ in applySettings() }
@@ -128,6 +143,11 @@ struct ContentView: View {
             .onAppear {
                 vm.captions = captions
                 captions.videoTimeProvider = { [weak vm] in vm?.currentTime ?? 0 }
+                browser.onPlayVideo = { url, headers in
+                    selectedTab = 0
+                    urlText = url
+                    play(url, headers: headers)
+                }
                 applySettings()
                 retryModel()
             }
@@ -421,6 +441,7 @@ struct ContentView: View {
             Form {
                 Section("字幕") {
                     Toggle("字幕开关（识别与显示）", isOn: $captionsOn)
+                    Toggle("幻听过滤（去掉音乐段假字幕）", isOn: $hallucinationFilter)
                     Picker("显示模式", selection: $displayModeRaw) {
                         ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
@@ -488,12 +509,13 @@ struct ContentView: View {
         captions.enabled = captionsOn
         captions.displayDelay = captionDelay
         captions.keepCount = keepCount
+        captions.hallucinationFilter = hallucinationFilter
     }
 
-    private func play(_ raw: String) {
+    private func play(_ raw: String, headers: [String: String] = [:]) {
         let url = raw.trimmingCharacters(in: .whitespaces)
         guard !url.isEmpty else { return }
-        vm.load(urlString: url)
+        vm.load(urlString: url, headers: headers)
         // 播放 artplayer 示例时自动加载官方参考字幕（调试对照）
         if url == ReferenceSubtitles.artplayerVideoURL, !reference.isLoaded {
             Task { await reference.loadArtplayerSample() }

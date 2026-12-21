@@ -109,6 +109,8 @@ final class CaptionEngine: ObservableObject {
     private var worker: Task<Void, Never>?
     var language: CaptionLanguage = .japanese
     var enabled = true
+    /// 幻听过滤：丢弃纯音乐段的假字幕（默认开）
+    var hallucinationFilter = true
     var displayDelay: Double = 0
     /// 同时保留显示的句数（默认 1，新句替换旧句）
     var keepCount = 1
@@ -218,6 +220,33 @@ final class CaptionEngine: ObservableObject {
             + debugLog.map(\.text)).joined(separator: "\n")
     }
 
+    /// 去掉纯音乐段常见幻听：括号标注（音楽/エンディング/BGM 等）、重复短语
+    static func stripHallucination(_ raw: String) -> String {
+        var text = raw
+        // 括号标注整体移除，如 (音楽)（エンディング）[Music]【拍手】
+        let bracketPattern = "[\\(\\（\\[【][^\\)\\）\\]】]{0,20}[\\)\\）\\]】]"
+        if let regex = try? NSRegularExpression(pattern: bracketPattern) {
+            let range = NSRange(text.startIndex..., in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        }
+        let blacklist = ["音楽", "エンディング", "オープニング", "BGM",
+                         "ご視聴ありがとうございました", "チャンネル登録",
+                         "字幕", "拍手", "笑い声", "Music", "music"]
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if blacklist.contains(trimmed) { return "" }
+        // 重复短语：同一短句重复 3 次以上视为幻听
+        let compact = trimmed.replacingOccurrences(of: " ", with: "")
+        if compact.count >= 6 {
+            for len in 2...6 where compact.count % len == 0 {
+                let unit = String(compact.prefix(len))
+                if String(repeating: unit, count: compact.count / len) == compact {
+                    return ""
+                }
+            }
+        }
+        return trimmed
+    }
+
     private func startWorkerIfNeeded() {
         guard worker == nil else { return }
         worker = Task { [weak self] in
@@ -242,18 +271,37 @@ final class CaptionEngine: ObservableObject {
         let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(chunk.count))
         guard rms > 0.005 else { return }
 
-        let options = DecodingOptions(
+        var options = DecodingOptions(
             task: .transcribe,
             language: language.code,
             detectLanguage: language == .auto
         )
+        if hallucinationFilter {
+            // 比默认（0.6 / -1.0）更严：音乐段更容易被判为无语音
+            options.noSpeechThreshold = 0.5
+            options.logProbThreshold = -0.7
+            options.compressionRatioThreshold = 2.2
+        }
         // chunk 是已播放音频，语音位置近似为当前播放时间减窗口长度
         let speechTime = max(videoTimeProvider() - Double(windowSamples) / Double(sampleRate), 0)
         let start = Date()
         guard let results = try? await whisper.transcribe(audioArray: chunk, decodeOptions: options) else { return }
         let infer = Date().timeIntervalSince(start)
-        let text = results.map(\.text).joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var text: String
+        if hallucinationFilter {
+            // 按 segment 的 noSpeechProb / avgLogprob 再过滤一层
+            let segments = results.flatMap(\.segments).filter { segment in
+                !(segment.noSpeechProb > 0.6 && segment.avgLogprob > -0.5)
+                    && segment.noSpeechProb <= 0.85
+            }
+            text = segments.isEmpty
+                ? ""
+                : segments.map(\.text).joined()
+            text = Self.stripHallucination(text)
+        } else {
+            text = results.map(\.text).joined()
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return }
         if lines.last?.original != text, pending.last?.line.original != text {
             let line = CaptionLine(original: text, translated: nil,
