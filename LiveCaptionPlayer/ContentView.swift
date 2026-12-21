@@ -810,7 +810,7 @@ struct ContentView: View {
                     Picker("下载源", selection: $endpointRaw) {
                         ForEach(DownloadEndpoint.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
-                    ForEach(WhisperModel.allCases) { model in
+                    ForEach(WhisperModel.allCases.filter { $0 != .kotobaQuantized }) { model in // kotoba 量化版转换中，暂隐藏入口
                         modelRow(model)
                     }
                     if case .downloading = captions.modelState {
