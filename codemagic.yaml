@@ -18,13 +18,17 @@ workflows:
         script: xcodegen generate
       - name: Build (no signing)
         script: |
+          xcodebuild -version
+          xcodebuild -resolvePackageDependencies -project LiveCaptionPlayer.xcodeproj -scheme LiveCaptionPlayer
+          set -o pipefail
           xcodebuild -project LiveCaptionPlayer.xcodeproj \
             -scheme LiveCaptionPlayer \
             -configuration Release \
-            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee build.log | tail -50
       - name: Package unsigned IPA
         script: |
           APP=$(find build -name "LiveCaptionPlayer.app" -path "*Release-iphoneos*" | head -1)
