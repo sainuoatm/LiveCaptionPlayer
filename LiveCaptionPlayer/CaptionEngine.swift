@@ -181,6 +181,14 @@ final class CaptionEngine: ObservableObject {
     private var loggedTimelineIds = Set<UUID>()
     private var shownTimelineId: UUID?
     private var prefetchTriggerCount = 0
+    /// 预识别单循环标识：同一视频只保留一个循环，新触发只更新目标位置，
+    /// 不取消正在读取的段（旧实现每次触发都 cancel，Reader/导出被停止
+    /// 报 AVFoundationErrorDomain -11838，且取消被误记为预识别失败）
+    private var prefetchLoopId = 0
+    private var prefetchLoopRunning = false
+    /// 每次 startPrefetch 自增；段读取/识别期间 epoch 变了说明 seek/换视频，
+    /// 该段结果丢弃、循环跳到新目标，但不取消正在进行的读取
+    private var prefetchEpoch = 0
     /// 实时音频缓冲首采样对应的视频时间（近似），用于窗口起始换算
     private var bufferStartVideoTime: Double?
 
@@ -278,11 +286,14 @@ final class CaptionEngine: ObservableObject {
         pending = []
         timeline = []
         shownTimelineId = nil
-        prefetchTask?.cancel()
-        prefetchTask = nil
+        // 不取消预识别循环：seek/load 紧接着会 startPrefetch 更新目标位置，
+        // 正在读取的段读完后按 epoch 丢弃结果即可（取消会让 Reader/导出
+        // 报 -11838 操作已停止，并被误记为预识别不可用）
     }
 
-    /// 播放/seek 后调用：从 from 处提前识别 prefetchAhead 秒
+    /// 播放/seek 后调用：从 from 处提前识别 prefetchAhead 秒。
+    /// 同一视频重复触发（续播 seek、手动 seek、设置变更）只更新目标位置，
+    /// 不取消正在读取的段；换视频才取消旧循环。
     func startPrefetch(asset: AVURLAsset, from: Double,
                        headers: [String: String] = [:]) {
         prefetchAsset = asset
@@ -290,7 +301,8 @@ final class CaptionEngine: ObservableObject {
         // AVURLAsset 没有公开 options 属性，请求头由播放器显式传入
         prefetchOptions = headers.isEmpty
             ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
-        if lastPrefetchURLString != asset.url.absoluteString {
+        let sameVideo = lastPrefetchURLString == asset.url.absoluteString
+        if !sameVideo {
             lastPrefetchURLString = asset.url.absoluteString
             systemLogKeys.removeAll()
         }
@@ -301,8 +313,7 @@ final class CaptionEngine: ObservableObject {
         prefetchFinished = false
         timeline = []
         shownTimelineId = nil
-        prefetchTask?.cancel()
-        prefetchTask = nil
+        prefetchEpoch += 1
         prefetchTriggerCount += 1
         let trigger = prefetchTriggerCount
         guard prefetchEnabled else {
@@ -310,15 +321,34 @@ final class CaptionEngine: ObservableObject {
                          message: "[预识别未触发：设置开关关闭（from=\(String(format: "%.1f", from))s）]")
             return
         }
+        if sameVideo, prefetchLoopRunning {
+            // 单循环已在跑：只更新目标位置，正在读的段读完后按 epoch 丢弃，
+            // 绝不 cancel（取消正是 -11838/CancellationError 的来源）
+            addSystemLog(key: "prefetch-trigger-\(trigger)",
+                         message: "[预识别已更新目标#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(prefetchAhead))s（单循环继续，不取消正在读取的段）]")
+            return
+        }
+        if prefetchLoopRunning {
+            // 换视频：旧循环必须停；旧循环靠 loopId 识别自己已过期，
+            // 其取消错误不会被记为失败、不会污染新视频状态
+            prefetchTask?.cancel()
+        }
+        prefetchLoopId += 1
+        let loopId = prefetchLoopId
+        prefetchLoopRunning = true
         // 触发即记日志，绝不静默：后续启用/失败/等待原因都会再记
         addSystemLog(key: "prefetch-trigger-\(trigger)",
                      message: "[预识别已触发#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(prefetchAhead))s 模型就绪=\(isReady) 字幕开=\(enabled) url=\(asset.url.lastPathComponent)]")
-        prefetchTask = Task { [weak self] in await self?.prefetchLoop(trigger: trigger) }
+        // 独立非结构化任务存放在引擎里，不随 SwiftUI 视图生命周期取消；
+        // 模型未就绪时循环内等待，不取消后重触发
+        prefetchTask = Task.detached(priority: .utility) { [weak self] in
+            await self?.prefetchLoop(loopId: loopId)
+        }
     }
 
     /// 设置里重新打开预识别时，从当前播放位置恢复
     func resumePrefetchIfNeeded() {
-        guard prefetchEnabled, prefetchTask == nil else { return }
+        guard prefetchEnabled, !prefetchLoopRunning else { return }
         guard let asset = prefetchAsset else {
             addSystemLog(key: "prefetch-resume-no-asset",
                          message: "[预识别未恢复：尚无播放资产（还没播放过视频）]")
@@ -328,13 +358,30 @@ final class CaptionEngine: ObservableObject {
         startPrefetch(asset: asset, from: videoTimeProvider(), headers: headers)
     }
 
-    private func prefetchLoop(trigger: Int) async {
-        while !Task.isCancelled {
-            guard prefetchEnabled, !prefetchFailed, !prefetchFinished,
-                  prefetchURL != nil else { return }
-            guard isReady, enabled else {
-                addSystemLog(key: "prefetch-wait-\(trigger)",
-                             message: "[预识别等待中#\(trigger)：模型就绪=\(isReady) 字幕开=\(enabled)，就绪后自动开始]")
+    /// 预识别单循环：同一视频只有一个循环在跑。
+    /// seek/重复触发只更新 prefetchFrom/coveredUntil 并自增 epoch，
+    /// 正在读取的段不取消、读完按 epoch 丢弃结果后跳到新目标；
+    /// 换视频时 loopId 过期，旧循环的取消错误不记失败、不污染状态。
+    private func prefetchLoop(loopId: Int) async {
+        defer {
+            if loopId == prefetchLoopId {
+                prefetchLoopRunning = false
+                prefetchTask = nil
+            }
+        }
+        var segmentRetries = 0
+        while loopId == prefetchLoopId, !Task.isCancelled {
+            // 开关关/已失败/已到片尾时不退出循环：seek 或重新打开开关后
+            // startPrefetch 会重置状态并更新 epoch，循环自动恢复
+            guard prefetchEnabled, enabled, !prefetchFailed, !prefetchFinished,
+                  prefetchURL != nil else {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                continue
+            }
+            guard isReady else {
+                // 模型未就绪就等，不取消后重触发（旧实现等待中被新触发取消）
+                addSystemLog(key: "prefetch-wait-\(loopId)",
+                             message: "[预识别等待中：模型未就绪，就绪后自动开始]")
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
             }
@@ -346,32 +393,36 @@ final class CaptionEngine: ObservableObject {
             // 每次往前读 10 秒音频（只提前有限时长，不整片下载）
             let segStart = coveredUntil
             let segEnd = segStart + 10
+            let epoch = prefetchEpoch
             do {
                 guard let url = prefetchURL else {
-                    addSystemLog(key: "prefetch-no-url-\(trigger)",
-                                 message: "[预识别未触发#\(trigger)：prefetchURL 为空]")
-                    return
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
                 }
-                addSystemLog(key: "prefetch-reading-\(trigger)",
-                             message: "[预识别读取中#\(trigger)：\(String(format: "%.1f", segStart))-\(String(format: "%.1f", segEnd))s 音频]")
+                addSystemLog(key: "prefetch-reading-\(loopId)-\(epoch)",
+                             message: "[预识别读取中：\(String(format: "%.1f", segStart))-\(String(format: "%.1f", segEnd))s 音频]")
                 let (samples, path) = try await Self.readAudio(
                     url: url, options: prefetchOptions, from: segStart, to: segEnd)
-                addSystemLog(key: "prefetch-path-\(trigger)",
-                             message: "[预识别已启用#\(trigger)：\(path)]")
-                if Task.isCancelled { return }
+                // 读取期间 seek/换视频：结果丢弃，coveredUntil 已被新触发
+                // 设为新目标，下一轮从新位置读；不把取消/过期记为失败
+                guard loopId == prefetchLoopId, epoch == prefetchEpoch else { continue }
+                segmentRetries = 0
+                addSystemLog(key: "prefetch-path-\(loopId)",
+                             message: "[预识别已启用：\(path)]")
                 if samples.count < sampleRate / 2 {
                     prefetchFinished = true
-                    return
+                    continue
                 }
                 let segSeconds = Double(samples.count) / Double(sampleRate)
                 var offset = 0.0
                 while offset + 1.5 <= segSeconds {
-                    if Task.isCancelled { return }
+                    if loopId != prefetchLoopId || epoch != prefetchEpoch { break }
                     let startIdx = Int(offset * Double(sampleRate))
                     let endIdx = min(startIdx + windowSamples, samples.count)
                     let chunk = Array(samples[startIdx..<endIdx])
                     if let (segments, infer, ctx) = await transcribeChunk(
                         chunk, context: contextEnabled ? lastPrefetchText : nil) {
+                        if loopId != prefetchLoopId || epoch != prefetchEpoch { break }
                         for seg in segments {
                             lastPrefetchText = seg.text
                             let segStartTime = segStart + offset + seg.start
@@ -400,13 +451,32 @@ final class CaptionEngine: ObservableObject {
                     }
                     offset += stepSeconds
                 }
-                coveredUntil = segStart + segSeconds
-                if segSeconds < 9 { prefetchFinished = true }
+                if loopId == prefetchLoopId, epoch == prefetchEpoch {
+                    coveredUntil = segStart + segSeconds
+                    if segSeconds < 9 { prefetchFinished = true }
+                }
             } catch {
+                // 过期循环/epoch 已变（seek/换视频）或任务被取消：
+                // 不是预识别失败，静默跳到新目标，绝不置 prefetchFailed
+                if loopId != prefetchLoopId || epoch != prefetchEpoch
+                    || error is CancellationError || Task.isCancelled {
+                    continue
+                }
+                let ns = error as NSError
+                // -11838 操作已停止多为读取被系统/超时打断，同段重试一次再放弃
+                if ns.code == -11838 || ns.localizedDescription.contains("-11838") {
+                    segmentRetries += 1
+                    if segmentRetries <= 1 {
+                        addSystemLog(key: "prefetch-retry-\(loopId)-\(epoch)",
+                                     message: "[预识别读取被停止（-11838），同段重试一次：\(String(format: "%.1f", segStart))s]")
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        continue
+                    }
+                }
                 prefetchFailed = true
-                addSystemLog(key: "prefetch-failed-\(trigger)",
-                             message: "[预识别不可用#\(trigger)，退回实时识别。原因：\(Self.errorDetail(error))]")
-                return
+                addSystemLog(key: "prefetch-failed-\(loopId)-\(epoch)",
+                             message: "[预识别不可用，退回实时识别。原因：\(Self.errorDetail(error))]")
+                // 不退出：seek 后 startPrefetch 重置 prefetchFailed 即可恢复
             }
         }
     }
@@ -471,6 +541,10 @@ final class CaptionEngine: ObservableObject {
             readerError = NSError(domain: "prefetch", code: 11, userInfo: [
                 NSLocalizedDescriptionKey: "资产 isReadable=false（如 HLS 流）"])
         }
+        // 任务已被取消（换视频）就直接抛取消，不要再走导出兜底——
+        // 导出会跟着被停止报 -11838，掩盖真正的取消原因
+        if Task.isCancelled { throw CancellationError() }
+        if let readerError, readerError is CancellationError { throw readerError }
         // 兜底：导出该时间段音频到临时文件，再本地读取
         guard isExportable else {
             throw NSError(domain: "prefetch", code: 12, userInfo: [
@@ -587,9 +661,11 @@ final class CaptionEngine: ObservableObject {
         session.timeRange = CMTimeRange(
             start: CMTime(seconds: from, preferredTimescale: 600),
             end: CMTime(seconds: to, preferredTimescale: 600))
+        if Task.isCancelled { throw CancellationError() }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             session.exportAsynchronously { cont.resume() }
         }
+        if Task.isCancelled { throw CancellationError() }
         guard session.status == .completed else {
             throw NSError(domain: "prefetch", code: 21, userInfo: [
                 NSLocalizedDescriptionKey: "导出 status=\(session.status.rawValue)，export.error=\(session.error.map(errorDetail) ?? "nil")"])
@@ -739,6 +815,14 @@ final class CaptionEngine: ObservableObject {
 
     static func stripHallucination(_ raw: String) -> String {
         var text = stripSpecialTokens(raw)
+        // 带 ♪/♫ 的是音乐/歌词段（如「♪~♪~ 遠目を澄ましたかい」），整句丢弃；
+        // 残留的音乐符号与波浪线一并清掉
+        if text.contains("♪") || text.contains("♫") || text.contains("♬") {
+            return ""
+        }
+        text = text.replacingOccurrences(of: "♪", with: "")
+            .replacingOccurrences(of: "♫", with: "")
+            .replacingOccurrences(of: "♬", with: "")
         // 括号标注整体移除，如 (音楽)（エンディング）[Music]【拍手】
         let bracketPattern = "[\\(\\（\\[【][^\\)\\）\\]】]{0,20}[\\)\\）\\]】]"
         if let regex = try? NSRegularExpression(pattern: bracketPattern) {
@@ -750,6 +834,13 @@ final class CaptionEngine: ObservableObject {
                          "字幕", "拍手", "笑い声", "Music", "music"]
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if blacklist.contains(trimmed) { return "" }
+        // 只剩标点/符号/波浪线（如「~♪~」清完的残渣）整句丢弃
+        let meaningful = trimmed.unicodeScalars.filter {
+            !CharacterSet.punctuationCharacters.contains($0)
+                && !CharacterSet.symbols.contains($0)
+                && !CharacterSet.whitespacesAndNewlines.contains($0)
+        }
+        if meaningful.isEmpty { return "" }
         // 重复短语：同一短句重复 3 次以上视为幻听
         let compact = trimmed.replacingOccurrences(of: " ", with: "")
         if compact.count >= 6 {
@@ -795,6 +886,66 @@ final class CaptionEngine: ObservableObject {
         return gap < 1.5 && gap > -2.5 && isIncompleteSentence(prevText)
     }
 
+    /// 上下文复读去重：识别结果以 prompt（上一句）或其尾部片段开头时剥离，
+    /// 如 prompt=「まるで夢の景色の」、结果=「まるで夢の景色のまるで夢の景色のように」
+    /// →「まるで夢の景色のように」。只剥 ≥4 字的重叠，避免误删合法重复词。
+    static func stripContextEcho(_ text: String, context: String) -> String {
+        var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ctx = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !result.isEmpty, !ctx.isEmpty else { return result }
+        if result.hasPrefix(ctx), result.count > ctx.count {
+            // 只剥一次：剥完就是完整新句，再按尾部重叠剥会把新句本身吃掉
+            // （「まるで夢の景色の」+「まるで夢の景色のように」剥一次正好）
+            return String(result.dropFirst(ctx.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let maxOverlap = min(ctx.count, result.count)
+        if maxOverlap >= 4 {
+            for k in stride(from: maxOverlap, through: 4, by: -1) {
+                let tail = String(ctx.suffix(k))
+                if result.hasPrefix(tail), result.count > k {
+                    // 剥离后剩余部分不能以同一片段再次开头到只剩残渣：
+                    // 剩余长度至少 2 字才剥
+                    if result.count - k >= 2 {
+                        result = String(result.dropFirst(k))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    /// 句内紧邻重复去重：如「私たちは私たちは会えば…」→「私たちは会えば…」，
+    /// 「まるで夢の景色のまるで夢の景色のように」→「まるで夢の景色のように」。
+    /// 找最长的「前缀在紧随其后位置再次出现」的重复，只剥一次。
+    static func stripInternalRepeat(_ text: String) -> String {
+        let chars = Array(text)
+        guard chars.count >= 8 else { return text }
+        // 重复单元长度 4...16，且重复后剩余至少 2 字
+        for len in stride(from: min(16, chars.count / 2), through: 4, by: -1) {
+            let unit = Array(chars[0..<len])
+            let next = Array(chars[len..<min(len * 2, chars.count)])
+            if next.count == len, unit == next {
+                return String(chars[len...])
+            }
+            // 前缀与后续片段大面积重叠（差 1-2 字，如 の/に 结尾差异）：
+            // 前 len 字与从 len-2 处开始的 len 字有 ≥len-2 字相同则视为复读
+            if len >= 6, chars.count > len + 4 {
+                let shift = len - 2
+                let candidate = Array(chars[shift..<min(shift + len, chars.count)])
+                if candidate.count == len {
+                    let same = zip(unit, candidate).filter { $0 == $1 }.count
+                    if same >= len - 2 {
+                        return String(chars[shift...])
+                    }
+                }
+            }
+        }
+        return text
+    }
+
     /// 识别一段音频（实时与预识别共用），返回 segment 列表（相对窗口起止）、推理耗时、是否带上下文。
     /// 上下文：上一句文本用 tokenizer 编码为 promptTokens 喂给解码器
     /// （WhisperKit 内部以 startOfPrevious 标记前置，等价 conditionOnPreviousText），
@@ -804,10 +955,12 @@ final class CaptionEngine: ObservableObject {
         guard let whisper else { return nil }
         let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(chunk.count, 1)))
         guard rms > 0.005 else { return nil }
+        // prompt 只传上一句尾部（约 40 字）：传整句容易让模型复读前文
+        // （如「まるで夢の景色のまるで夢の景色のように」）
+        let promptText = context.map { String($0.suffix(40)) }
         var promptTokens: [Int]?
-        if let context, !context.isEmpty, let tokenizer = whisper.tokenizer {
-            // 只取最近约 100 个 token，内部还会按上限截断
-            promptTokens = Array(tokenizer.encode(text: context).suffix(100))
+        if let promptText, !promptText.isEmpty, let tokenizer = whisper.tokenizer {
+            promptTokens = Array(tokenizer.encode(text: promptText).suffix(60))
             if promptTokens?.isEmpty == true { promptTokens = nil }
         }
         let options = DecodingOptions(
@@ -834,10 +987,15 @@ final class CaptionEngine: ObservableObject {
             }
         }
         var cleaned: [SegmentResult] = segments.compactMap { segment in
-            let text = (hallucinationFilter
+            var text = (hallucinationFilter
                         ? Self.stripHallucination(segment.text)
                         : Self.stripSpecialTokens(segment.text))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            // 上下文复读去重：结果以 prompt/上一句的尾部片段开头则剥离
+            if let context {
+                text = Self.stripContextEcho(text, context: context)
+            }
+            text = Self.stripInternalRepeat(text)
             guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return nil }
             return SegmentResult(text: text,
                                  start: Double(segment.start),
@@ -845,8 +1003,10 @@ final class CaptionEngine: ObservableObject {
         }
         if cleaned.isEmpty {
             // segment 全被过滤但整段文本可用时兜底一条（时间用整窗）
-            let whole = Self.stripHallucination(results.map(\.text).joined())
+            var whole = Self.stripHallucination(results.map(\.text).joined())
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let context { whole = Self.stripContextEcho(whole, context: context) }
+            whole = Self.stripInternalRepeat(whole)
             guard !whole.isEmpty, !whole.contains("[BLANK_AUDIO]") else { return nil }
             cleaned = [SegmentResult(text: whole, start: 0, end: windowSeconds)]
         }
