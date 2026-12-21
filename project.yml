@@ -7,6 +7,9 @@ packages:
   WhisperKit:
     url: https://github.com/argmaxinc/WhisperKit
     from: "1.0.0"
+  SherpaOnnx:
+    url: https://github.com/k2-fsa/sherpa-onnx
+    exactVersion: "2.0.4"
 targets:
   LiveCaptionPlayer:
     type: application
@@ -18,8 +21,8 @@ targets:
       path: LiveCaptionPlayer/Info.plist
       properties:
         CFBundleDisplayName: 实时字幕播放器
-        CFBundleShortVersionString: "0.1.14"
-        CFBundleVersion: "15"
+        CFBundleShortVersionString: "0.1.15"
+        CFBundleVersion: "16"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -35,9 +38,11 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.huahua.LiveCaptionPlayer
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "0.1.14"
-        CURRENT_PROJECT_VERSION: "16"
+        MARKETING_VERSION: "0.1.15"
+        CURRENT_PROJECT_VERSION: "17"
         CODE_SIGNING_ALLOWED: NO
     dependencies:
       - package: WhisperKit
         product: WhisperKit
+      - package: SherpaOnnx
+        product: sherpa-onnx

@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import WhisperKit
+import SherpaOnnx
 
 enum CaptionLanguage: String, CaseIterable, Identifiable {
     case japanese = "日语（译中文）", auto = "自动", chinese = "中文", english = "英文"
@@ -104,6 +105,8 @@ enum WhisperModel: String, CaseIterable, Identifiable {
     /// kotoba-whisper v2.2 日语专用（large-v3 蒸馏+ReazonSpeech 训练，
     /// 社区 CoreML 版 yslinear/kotoba-whisper-v2.2-coreml，约 1.5GB）
     case kotoba = "kotoba-tech_kotoba-whisper-v2.2"
+    /// Qwen3-ASR 0.6B int8（sherpa-onnx 引擎，多语言，约 990MB）
+    case qwen3 = "sherpa-onnx-qwen3-asr-0.6B-int8"
     var id: String { rawValue }
     var shortName: String {
         switch self {
@@ -112,6 +115,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .small: return "small"
         case .largeV3Turbo: return "large-v3-turbo"
         case .kotoba: return "kotoba-whisper"
+        case .qwen3: return "Qwen3-ASR"
         }
     }
     /// 已知约总大小（MB），下载回调不给字节数时估算进度显示
@@ -122,6 +126,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .small: return 465
         case .largeV3Turbo: return 646
         case .kotoba: return 1533
+        case .qwen3: return 987
         }
     }
     var label: String {
@@ -131,6 +136,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .small: return "small（默认，约465MB）"
         case .largeV3Turbo: return "large-v3-turbo（更准更耗电，约650MB）"
         case .kotoba: return "kotoba-whisper 日语专用（约1.5GB）"
+        case .qwen3: return "Qwen3-ASR 0.6B（多语言，约990MB）"
         }
     }
 }
@@ -176,6 +182,8 @@ final class CaptionEngine: ObservableObject {
     }
 
     private var whisper: WhisperKit?
+    /// Qwen3-ASR 的 sherpa-onnx 识别器（与 whisper 二选一）
+    private var sherpa: SherpaOnnxOfflineRecognizer?
     private var loadedModel: WhisperModel?
     private var buffer: [Float] = []
     private let lock = NSLock()
@@ -265,13 +273,17 @@ final class CaptionEngine: ObservableObject {
     func loadModel(_ model: WhisperModel, endpoint: DownloadEndpoint = .mirror, force: Bool = false) async {
         if case .downloading = modelState { return }
         if case .loading = modelState { return }
-        guard force || loadedModel != model || whisper == nil else { return }
+        guard force || loadedModel != model || (whisper == nil && sherpa == nil) else { return }
         // 本地已有完整模型：直接本地加载，跳过联网检查/下载
         let check = Self.localModelCheck(for: model)
         addSystemLog(key: "model-check-\(model.rawValue)-\(check.found != nil)",
                      message: "[本地模型检查 \(model.shortName)：\(check.detail)]")
         if let local = check.found {
             modelState = .loading(local: true)
+            if model == .qwen3 {
+                if await loadQwen3(folder: local) { return }
+                // 加载失败落到下面重新下载
+            } else {
             do {
                 whisper = try await WhisperKit(WhisperKitConfig(
                     model: model.rawValue,
@@ -280,6 +292,7 @@ final class CaptionEngine: ObservableObject {
                     tokenizerFolder: model == .kotoba ? local : nil,
                     download: false
                 ))
+                sherpa = nil
                 loadedModel = model
                 activeModel = model
                 modelState = .ready
@@ -294,6 +307,7 @@ final class CaptionEngine: ObservableObject {
                 whisper = nil
                 loadedModel = nil
             }
+            }
         }
         guard await downloadModel(model, endpoint: endpoint) != nil else { return }
         guard let folder = Self.localModelCheck(for: model).found else {
@@ -302,6 +316,12 @@ final class CaptionEngine: ObservableObject {
             return
         }
         modelState = .loading(local: false)
+        if model == .qwen3 {
+            if await loadQwen3(folder: folder) { return }
+            modelState = .failed(message: "Qwen3-ASR 加载失败，请重试",
+                                  detail: "sherpa recognizer create failed")
+            return
+        }
         do {
             whisper = try await WhisperKit(WhisperKitConfig(
                 model: model.rawValue,
@@ -310,6 +330,7 @@ final class CaptionEngine: ObservableObject {
                 tokenizerFolder: model == .kotoba ? folder : nil,
                 download: false
             ))
+            sherpa = nil
             loadedModel = model
             activeModel = model
             modelState = .ready
@@ -323,6 +344,34 @@ final class CaptionEngine: ObservableObject {
         }
     }
 
+
+    /// 创建 Qwen3-ASR sherpa-onnx 识别器（CPU，4 线程）。成功置就绪返回 true。
+    private func loadQwen3(folder: URL) async -> Bool {
+        let recognizer = await Task.detached(priority: .userInitiated) {
+            () -> SherpaOnnxOfflineRecognizer? in
+            var config = sherpaOnnxOfflineRecognizerConfig(
+                featConfig: sherpaOnnxFeatureConfig(),
+                modelConfig: sherpaOnnxOfflineModelConfig(
+                    tokens: "",
+                    numThreads: 4,
+                    qwen3Asr: sherpaOnnxOfflineQwen3ASRModelConfig(
+                        convFrontend: folder.appendingPathComponent("conv_frontend.onnx").path,
+                        encoder: folder.appendingPathComponent("encoder.int8.onnx").path,
+                        decoder: folder.appendingPathComponent("decoder.int8.onnx").path,
+                        tokenizer: folder.appendingPathComponent("tokenizer").path)))
+            return SherpaOnnxOfflineRecognizer(config: &config)
+        }.value
+        guard let recognizer else { return false }
+        sherpa = recognizer
+        whisper = nil
+        loadedModel = .qwen3
+        activeModel = .qwen3
+        modelState = .ready
+        refreshModelSizes()
+        startWorkerIfNeeded()
+        return true
+    }
+
     /// 仅下载模型到本地（不切换使用）；已下载直接返回目录。
     /// 进度经 modelState.downloading 发布，回调不给字节数时按已知大小估算。
     @discardableResult
@@ -334,14 +383,14 @@ final class CaptionEngine: ObservableObject {
         if case .downloading = modelState { return nil }
         let wasReady = isReady
         modelState = .downloading(model: model, fraction: 0, downloaded: 0, total: 0)
-        // kotoba 在自定义仓库，WhisperKit.download 只下官方仓库，手动逐文件下载
-        if model == .kotoba {
-            let folder = await downloadKotoba(endpoint: endpoint)
+        // kotoba/Qwen3 在自定义仓库，WhisperKit.download 只下官方仓库，手动逐文件下载
+        if model == .kotoba || model == .qwen3 {
+            let folder = await downloadManual(model, endpoint: endpoint)
             if folder != nil { refreshModelSizes() }
             modelState = folder != nil ? (wasReady ? .ready : .idle)
                 : (wasReady ? .ready
-                   : .failed(message: "kotoba 模型下载失败，请检查网络后重试",
-                             detail: "kotoba manual download failed"))
+                   : .failed(message: "\(model.shortName) 模型下载失败，请检查网络后重试",
+                             detail: "manual download failed"))
             return folder
         }
         do {
@@ -378,11 +427,11 @@ final class CaptionEngine: ObservableObject {
     }
 
 
-    /// kotoba-whisper 手动下载：仓库文件清单逐个下到持久目录，
-    /// 进度按总字节；tokenizer 文件一并下到模型目录（tokenizerFolder）。
-    private func downloadKotoba(endpoint: DownloadEndpoint) async -> URL? {
+    /// 自定义仓库模型手动下载：文件清单逐个下到持久目录，
+    /// 进度按总字节，已下完整的文件跳过（断点续下）。
+    private func downloadManual(_ model: WhisperModel, endpoint: DownloadEndpoint) async -> URL? {
         guard let base = Self.downloadBase else { return nil }
-        let folder = base.appendingPathComponent(WhisperModel.kotoba.rawValue)
+        let folder = base.appendingPathComponent(model.rawValue)
         // (仓库, 仓库内路径, 字节数, 落盘相对路径)
         let repo = "yslinear/kotoba-whisper-v2.2-coreml"
         let prefix = "kotoba-tech_kotoba-whisper-v2.2/"
@@ -414,6 +463,17 @@ final class CaptionEngine: ObservableObject {
             ("normalizer.json", 52666), ("generation_config.json", 3898),
             ("config.json", 1499), ("preprocessor_config.json", 340),
         ].map { (tokRepo, $0.0, Int64($0.1), $0.0) }
+        if model == .qwen3 {
+            let qRepo = "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
+            files = [
+                ("conv_frontend.onnx", 44148281),
+                ("encoder.int8.onnx", 182491662),
+                ("decoder.int8.onnx", 755914231),
+                ("tokenizer/merges.txt", 1671853),
+                ("tokenizer/tokenizer_config.json", 12487),
+                ("tokenizer/vocab.json", 2776833),
+            ].map { (qRepo, $0.0, Int64($0.1), $0.0) }
+        }
         let total = files.reduce(Int64(0)) { $0 + $1.2 }
         var done: Int64 = 0
         let fm = FileManager.default
@@ -435,7 +495,7 @@ final class CaptionEngine: ObservableObject {
                         guard case .downloading = self.modelState else { return }
                         let d = baseDone + written
                         self.modelState = .downloading(
-                            model: .kotoba,
+                            model: model,
                             fraction: Double(d) / Double(total),
                             downloaded: d, total: total)
                     }
@@ -443,17 +503,17 @@ final class CaptionEngine: ObservableObject {
                 try? fm.removeItem(at: dest)
                 try fm.moveItem(at: tmp, to: dest)
             } catch {
-                addSystemLog(key: "kotoba-dl-fail-\(rel)",
-                             message: "[kotoba 下载失败 \(rel)：\(error)]")
+                addSystemLog(key: "manual-dl-fail-\(model.rawValue)-\(rel)",
+                             message: "[\(model.shortName) 下载失败 \(rel)：\(error)]")
                 return nil
             }
             done += size
-            modelState = .downloading(model: .kotoba,
+            modelState = .downloading(model: model,
                                       fraction: Double(done) / Double(total),
                                       downloaded: done, total: total)
         }
-        guard Self.missingComponents(folder).isEmpty else { return nil }
-        UserDefaults.standard.set(folder.path, forKey: Self.folderKey(.kotoba))
+        guard Self.missingComponents(folder, for: model).isEmpty else { return nil }
+        UserDefaults.standard.set(folder.path, forKey: Self.folderKey(model))
         return folder
     }
 
@@ -500,14 +560,19 @@ final class CaptionEngine: ObservableObject {
         "modelFolder.\(model.rawValue)"
     }
 
-    private static let requiredComponents = ["MelSpectrogram.mlmodelc",
-                                             "AudioEncoder.mlmodelc",
-                                             "TextDecoder.mlmodelc"]
+    private static func requiredComponents(for model: WhisperModel) -> [String] {
+        model == .qwen3
+            ? ["conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx",
+               "tokenizer/vocab.json", "tokenizer/merges.txt",
+               "tokenizer/tokenizer_config.json"]
+            : ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc",
+               "TextDecoder.mlmodelc"]
+    }
 
     /// 目录缺哪些组件（空=完整）
-    private static func missingComponents(_ url: URL) -> [String] {
+    private static func missingComponents(_ url: URL, for model: WhisperModel) -> [String] {
         let fm = FileManager.default
-        return requiredComponents.filter {
+        return requiredComponents(for: model).filter {
             !fm.fileExists(atPath: url.appendingPathComponent($0).path)
         }
     }
@@ -532,7 +597,7 @@ final class CaptionEngine: ObservableObject {
         var notes: [String] = []
         func consider(_ url: URL, _ origin: String) -> URL? {
             guard fm.fileExists(atPath: url.path) else { return nil }
-            let missing = missingComponents(url)
+            let missing = missingComponents(url, for: model)
             if missing.isEmpty {
                 UserDefaults.standard.set(url.path, forKey: folderKey(model))
                 notes.append("\(origin) 完整：\(url.path)")
@@ -1478,6 +1543,29 @@ final class CaptionEngine: ObservableObject {
     /// 帮助专有名词与断句连贯；首句/seek 后无上下文。
     private func transcribeChunk(_ chunk: [Float],
                                  context: String?) async -> ([SegmentResult], Double, Bool)? {
+        // Qwen3-ASR（sherpa-onnx）：无 segment 时间戳，用窗口起止推算；
+        // 无 prompt 上下文，靠现有去重/合并逻辑
+        if loadedModel == .qwen3 {
+            guard let sherpa else { return nil }
+            let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 }
+                           / Float(max(chunk.count, 1)))
+            guard rms > 0.005 else { return nil }
+            let start = Date()
+            let text = await Task.detached(priority: .userInitiated) {
+                sherpa.decode(samples: chunk, sampleRate: 16000).text
+            }.value
+            let infer = Date().timeIntervalSince(start)
+            var cleaned = (hallucinationFilter
+                           ? Self.stripHallucination(text)
+                           : Self.stripSpecialTokens(text))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let context { cleaned = Self.stripContextEcho(cleaned, context: context) }
+            cleaned = Self.stripInternalRepeat(cleaned)
+            guard !cleaned.isEmpty else { return nil }
+            let chunkSeconds = Double(chunk.count) / Double(sampleRate)
+            return ([SegmentResult(text: cleaned, start: 0, end: chunkSeconds)],
+                    infer, false)
+        }
         guard let whisper else { return nil }
         // 窗口能量过低（静音）直接跳过识别，不给幻听留机会
         let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(chunk.count, 1)))
@@ -1561,8 +1649,7 @@ final class CaptionEngine: ObservableObject {
     }
 
     private func processOnce() async {
-        guard enabled, let whisper else { return }
-        _ = whisper
+        guard enabled, whisper != nil || sherpa != nil else { return }
         lock.lock()
         guard buffer.count >= windowSamples else { lock.unlock(); return }
         let chunk = Array(buffer.prefix(windowSamples))
