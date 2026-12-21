@@ -20,7 +20,7 @@ targets:
     info:
       path: LiveCaptionPlayer/Info.plist
       properties:
-        CFBundleDisplayName: 实时字幕播放器
+        CFBundleDisplayName: Subly
         CFBundleShortVersionString: "0.1.20"
         CFBundleVersion: "22"
         UILaunchStoryboardName: ""

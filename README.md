@@ -1,4 +1,4 @@
-# 实时字幕播放器（LiveCaptionPlayer）
+# Subly（实时字幕播放器）
 
 自制 iOS 播放器：播放视频直链的同时，用本地 Whisper 模型（WhisperKit / CoreML，跑在神经引擎上）实时识别**日语原文**，再用 Apple Translation framework 本地译成中文，双语字幕显示（不用 Whisper 的 translate 任务，它只能译成英文）。无需会员、无需上传音频。
 
@@ -34,7 +34,7 @@ AVPlayer ──音频──> MTAudioProcessingTap（抓 PCM）
 
 1. 把本目录推到 GitHub 仓库
 2. Actions 页手动运行 `Build unsigned IPA`（或 push 到 main 自动跑）
-3. 下载 artifact 里的 `LiveCaptionPlayer-unsigned.ipa`
+3. 下载 artifact 里的 `Subly-unsigned.ipa`
 4. 传到 iPhone，用 SideStore 打开该 ipa 签名安装（免费 Apple ID 签名 7 天有效，SideStore 可自动续签）
 
 ### 方式二：本地 Mac Xcode

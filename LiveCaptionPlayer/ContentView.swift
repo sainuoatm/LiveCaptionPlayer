@@ -18,6 +18,8 @@ struct ContentView: View {
     @StateObject private var captions = CaptionEngine()
     @StateObject private var reference = ReferenceSubtitles()
     @StateObject private var browser = BrowserViewModel()
+    @StateObject private var updateChecker = UpdateChecker()
+    @State private var copiedUpdateLink = false
     @State private var selectedTab = 0
     @State private var urlText = ""
     @State private var history: [String] = UserDefaults.standard.stringArray(forKey: "urlHistory") ?? []
@@ -133,6 +135,11 @@ struct ContentView: View {
                         .padding(.horizontal, 12).padding(.top, 4)
                 }
 
+                if let update = updateChecker.availableUpdate {
+                    updateBanner(version: update.version, url: update.url)
+                        .padding(.horizontal, 12).padding(.top, 8)
+                }
+
                 modelCard
                     .padding(.horizontal, 12).padding(.top, 8)
 
@@ -144,7 +151,7 @@ struct ContentView: View {
                 }
             }
             }
-            .navigationTitle("实时字幕")
+            .navigationTitle("Subly")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { captionQuickMenu }
@@ -224,6 +231,7 @@ struct ContentView: View {
                 }
                 applySettings()
                 retryModel()
+                updateChecker.check()  // 启动自动检查更新，失败静默
             }
         }
     }
@@ -751,6 +759,23 @@ struct ContentView: View {
         }
     }
 
+    private func updateBanner(version: String, url: URL) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill").foregroundStyle(.orange)
+            Text("Subly 有新版本 v\(version)").font(.subheadline)
+            Spacer()
+            Link("下载", destination: url).font(.subheadline)
+            Button(copiedUpdateLink ? "已复制" : "复制链接") {
+                UIPasteboard.general.string = url.absoluteString
+                copiedUpdateLink = true
+            }
+            .font(.subheadline)
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 10))
+    }
+
     // MARK: - 设置
 
     private var settings: some View {
@@ -825,12 +850,31 @@ struct ContentView: View {
                     Text("开启后主页下方显示识别日志（时间戳/原文/译文/耗时），可一键复制或分享；可加载 SRT 参考字幕按播放时间对照。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Section {
+                Section("关于 Subly") {
                     HStack {
                         Text("版本")
                         Spacer()
                         Text(appVersion).foregroundStyle(.secondary).monospacedDigit()
                     }
+                    switch updateChecker.state {
+                    case .checking:
+                        HStack { ProgressView(); Text("正在检查更新…") }
+                    case .upToDate:
+                        Text("已是最新版本").foregroundStyle(.secondary)
+                    case let .updateAvailable(version, url):
+                        Text("有新版本 v\(version)").foregroundStyle(.orange)
+                        Link("打开 Release 下载", destination: url)
+                        Button(copiedUpdateLink ? "已复制链接" : "复制 Release 链接") {
+                            UIPasteboard.general.string = url.absoluteString
+                            copiedUpdateLink = true
+                        }
+                    case .failed:
+                        Text("检查失败，请检查网络后重试")
+                            .foregroundStyle(.secondary)
+                    case .idle:
+                        EmptyView()
+                    }
+                    Button("检查更新") { updateChecker.check(manual: true) }
                 }
             }
             .onAppear { captions.refreshModelSizes() }
