@@ -23,6 +23,7 @@ struct CaptionLine: Identifiable, Equatable {
     var translated: String?
     /// 该句语音在视频中的近似时间（秒）
     var videoTime: Double = 0
+    var endTime: Double = 0
     /// 识别推理耗时（秒）
     var inferSeconds: Double = 0
     /// 显示时刻，用于停留超时淡出
@@ -38,6 +39,14 @@ struct TimedCaption: Identifiable, Equatable {
     var translated: String?
     var inferSeconds: Double = 0
     var contextUsed: Bool = false
+    var windowStart: Double = 0
+}
+
+/// Whisper segment（相对窗口的起止秒）
+struct SegmentResult {
+    var text: String
+    var start: Double
+    var end: Double
 }
 
 /// 调试日志一条
@@ -53,15 +62,25 @@ struct DebugEntry: Identifiable, Equatable {
     var source: String = "实时"
     /// 本窗口识别是否带上一句上下文（promptTokens）
     var contextUsed: Bool = false
+    /// 句子真实结束时间（segment 时间戳换算）；nil 表示未知
+    var sentenceEnd: Double?
+    /// 识别窗口在视频中的起始时间
+    var windowStart: Double?
+
+    static func stamp(_ v: Double) -> String {
+        let t = Int(max(v, 0))
+        return String(format: "%02d:%02d.%d", t / 60, t % 60,
+                      Int((max(v, 0) - Double(t)) * 10))
+    }
 
     var text: String {
-        let t = Int(videoTime)
-        let stamp = String(format: "%02d:%02d.%d", t / 60, t % 60,
-                           Int((videoTime - Double(t)) * 10))
+        let stamp = Self.stamp(videoTime)
+        let range = sentenceEnd.map { "-\(Self.stamp($0))" } ?? ""
+        let win = windowStart.map { " 窗口\(Self.stamp($0))" } ?? ""
         let latency = displayLatencyMs.map { " | 上屏延迟\($0)ms" } ?? ""
         let src = " | \(source)"
         let ctx = source == "系统" ? "" : (contextUsed ? " | 带上下文" : " | 无上下文")
-        return "[\(stamp)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s\(latency)\(src)\(ctx)"
+        return "[\(stamp)\(range)\(win)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s\(latency)\(src)\(ctx)"
     }
 }
 
@@ -161,6 +180,9 @@ final class CaptionEngine: ObservableObject {
     private var prefetchFinished = false
     private var loggedTimelineIds = Set<UUID>()
     private var shownTimelineId: UUID?
+    private var prefetchTriggerCount = 0
+    /// 实时音频缓冲首采样对应的视频时间（近似），用于窗口起始换算
+    private var bufferStartVideoTime: Double?
 
     private let sampleRate = 16000
     /// 识别窗口长度（秒），设置可选 3/4/6，默认 4（3 秒误听明显增多）
@@ -231,13 +253,25 @@ final class CaptionEngine: ObservableObject {
     }
 
     private func enqueue(_ samples: [Float]) {
-        lock.lock(); buffer.append(contentsOf: samples)
-        if buffer.count > sampleRate * 30 { buffer.removeFirst(buffer.count - sampleRate * 30) }
+        lock.lock()
+        if buffer.isEmpty {
+            // 缓冲为空时，新采样近似对应当前播放位置
+            bufferStartVideoTime = videoTimeProvider()
+        }
+        buffer.append(contentsOf: samples)
+        if buffer.count > sampleRate * 30 {
+            let drop = buffer.count - sampleRate * 30
+            buffer.removeFirst(drop)
+            if let start = bufferStartVideoTime {
+                bufferStartVideoTime = start + Double(drop) / Double(sampleRate)
+            }
+        }
         lock.unlock()
     }
 
     func reset() {
         lock.lock(); buffer.removeAll(); lock.unlock()
+        bufferStartVideoTime = nil
         lastRealtimeText = nil
         lastPrefetchText = nil
         lines = []
@@ -269,22 +303,38 @@ final class CaptionEngine: ObservableObject {
         shownTimelineId = nil
         prefetchTask?.cancel()
         prefetchTask = nil
-        guard prefetchEnabled else { return }
-        prefetchTask = Task { [weak self] in await self?.prefetchLoop() }
+        prefetchTriggerCount += 1
+        let trigger = prefetchTriggerCount
+        guard prefetchEnabled else {
+            addSystemLog(key: "prefetch-trigger-\(trigger)",
+                         message: "[预识别未触发：设置开关关闭（from=\(String(format: "%.1f", from))s）]")
+            return
+        }
+        // 触发即记日志，绝不静默：后续启用/失败/等待原因都会再记
+        addSystemLog(key: "prefetch-trigger-\(trigger)",
+                     message: "[预识别已触发#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(prefetchAhead))s 模型就绪=\(isReady) 字幕开=\(enabled) url=\(asset.url.lastPathComponent)]")
+        prefetchTask = Task { [weak self] in await self?.prefetchLoop(trigger: trigger) }
     }
 
     /// 设置里重新打开预识别时，从当前播放位置恢复
     func resumePrefetchIfNeeded() {
-        guard prefetchEnabled, prefetchTask == nil, let asset = prefetchAsset else { return }
+        guard prefetchEnabled, prefetchTask == nil else { return }
+        guard let asset = prefetchAsset else {
+            addSystemLog(key: "prefetch-resume-no-asset",
+                         message: "[预识别未恢复：尚无播放资产（还没播放过视频）]")
+            return
+        }
         let headers = prefetchOptions["AVURLAssetHTTPHeaderFieldsKey"] as? [String: String] ?? [:]
         startPrefetch(asset: asset, from: videoTimeProvider(), headers: headers)
     }
 
-    private func prefetchLoop() async {
+    private func prefetchLoop(trigger: Int) async {
         while !Task.isCancelled {
             guard prefetchEnabled, !prefetchFailed, !prefetchFinished,
                   prefetchURL != nil else { return }
             guard isReady, enabled else {
+                addSystemLog(key: "prefetch-wait-\(trigger)",
+                             message: "[预识别等待中#\(trigger)：模型就绪=\(isReady) 字幕开=\(enabled)，就绪后自动开始]")
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
             }
@@ -297,11 +347,17 @@ final class CaptionEngine: ObservableObject {
             let segStart = coveredUntil
             let segEnd = segStart + 10
             do {
-                guard let url = prefetchURL else { return }
+                guard let url = prefetchURL else {
+                    addSystemLog(key: "prefetch-no-url-\(trigger)",
+                                 message: "[预识别未触发#\(trigger)：prefetchURL 为空]")
+                    return
+                }
+                addSystemLog(key: "prefetch-reading-\(trigger)",
+                             message: "[预识别读取中#\(trigger)：\(String(format: "%.1f", segStart))-\(String(format: "%.1f", segEnd))s 音频]")
                 let (samples, path) = try await Self.readAudio(
                     url: url, options: prefetchOptions, from: segStart, to: segEnd)
-                addSystemLog(key: "prefetch-path",
-                             message: "[预识别已启用：\(path)]")
+                addSystemLog(key: "prefetch-path-\(trigger)",
+                             message: "[预识别已启用#\(trigger)：\(path)]")
                 if Task.isCancelled { return }
                 if samples.count < sampleRate / 2 {
                     prefetchFinished = true
@@ -314,18 +370,33 @@ final class CaptionEngine: ObservableObject {
                     let startIdx = Int(offset * Double(sampleRate))
                     let endIdx = min(startIdx + windowSamples, samples.count)
                     let chunk = Array(samples[startIdx..<endIdx])
-                    if let (text, infer, ctx) = await transcribeChunk(
+                    if let (segments, infer, ctx) = await transcribeChunk(
                         chunk, context: contextEnabled ? lastPrefetchText : nil) {
-                        lastPrefetchText = text
-                        let entry = TimedCaption(start: segStart + offset,
-                                                 end: segStart + offset + windowSeconds,
-                                                 original: text, translated: nil,
-                                                 inferSeconds: infer, contextUsed: ctx)
-                        let dup = timeline.suffix(3).contains {
-                            abs($0.start - entry.start) <= 4
-                                && Self.isSimilar($0.original, text)
+                        for seg in segments {
+                            lastPrefetchText = seg.text
+                            let segStartTime = segStart + offset + seg.start
+                            let segEndTime = segStart + offset + max(seg.end, seg.start)
+                            // 句子合并：间隔短且前句未完结则并入上一条（时间线按真实时间戳排队）
+                            if var last = timeline.last,
+                               Self.shouldMerge(prevText: last.original, prevEnd: last.end,
+                                                nextStart: segStartTime) {
+                                last.original += seg.text
+                                last.end = max(last.end, segEndTime)
+                                last.translated = nil
+                                timeline[timeline.count - 1] = last
+                                continue
+                            }
+                            let entry = TimedCaption(start: segStartTime,
+                                                     end: segEndTime,
+                                                     original: seg.text, translated: nil,
+                                                     inferSeconds: infer, contextUsed: ctx,
+                                                     windowStart: segStart + offset)
+                            let dup = timeline.suffix(3).contains {
+                                abs($0.start - entry.start) <= 4
+                                    && Self.isSimilar($0.original, seg.text)
+                            }
+                            if !dup { timeline.append(entry) }
                         }
-                        if !dup { timeline.append(entry) }
                     }
                     offset += stepSeconds
                 }
@@ -333,10 +404,36 @@ final class CaptionEngine: ObservableObject {
                 if segSeconds < 9 { prefetchFinished = true }
             } catch {
                 prefetchFailed = true
-                addSystemLog(key: "prefetch-failed",
-                             message: "[预识别不可用，退回实时识别。原因：\(error.localizedDescription)]")
+                addSystemLog(key: "prefetch-failed-\(trigger)",
+                             message: "[预识别不可用#\(trigger)，退回实时识别。原因：\(Self.errorDetail(error))]")
                 return
             }
+        }
+    }
+
+    /// 错误原文（domain/code/描述），方便真机日志定位
+    nonisolated static func errorDetail(_ error: Error) -> String {
+        let ns = error as NSError
+        return "\(ns.domain) code=\(ns.code) \(ns.localizedDescription)"
+    }
+
+    /// 给可能挂住的远程资产加载/读取加超时，超时抛错走兜底，绝不静默挂死
+    private nonisolated static func withTimeout<T: Sendable>(
+        _ seconds: Double, _ label: String,
+        _ work: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await work() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw NSError(domain: "prefetch", code: 30, userInfo: [
+                    NSLocalizedDescriptionKey: "\(label) 超时（\(Int(seconds))s）"])
+            }
+            guard let result = try await group.next() else {
+                throw NSError(domain: "prefetch", code: 31, userInfo: [
+                    NSLocalizedDescriptionKey: "\(label) 无结果"])
+            }
+            group.cancelAll()
+            return result
         }
     }
 
@@ -348,15 +445,20 @@ final class CaptionEngine: ObservableObject {
         async throws -> (samples: [Float], path: String) {
         // 关键：新建独立资产，不能复用 AVPlayerItem 正在播放的资产
         let asset = AVURLAsset(url: url, options: options)
-        let duration = try await asset.load(.duration).seconds
-        let isReadable = try await asset.load(.isReadable)
-        let isExportable = try await asset.load(.isExportable)
+        let (duration, isReadable, isExportable) = try await withTimeout(15, "资产属性加载") {
+            let d = try await asset.load(.duration).seconds
+            let r = try await asset.load(.isReadable)
+            let e = try await asset.load(.isExportable)
+            return (d, r, e)
+        }
         let end = duration.isFinite && duration > 0 ? min(to, duration) : to
         guard end > from else { return ([], "已到片尾") }
         var readerError: Error?
         if isReadable {
             do {
-                let samples = try await readWithReader(asset: asset, from: from, to: end)
+                let samples = try await withTimeout(20, "AVAssetReader 直读") {
+                    try await readWithReader(asset: asset, from: from, to: end)
+                }
                 if !samples.isEmpty {
                     return (samples, "AVAssetReader 独立资产直读")
                 }
@@ -373,15 +475,19 @@ final class CaptionEngine: ObservableObject {
         guard isExportable else {
             throw NSError(domain: "prefetch", code: 12, userInfo: [
                 NSLocalizedDescriptionKey:
-                    "直读失败（\(readerError?.localizedDescription ?? "未知")），且资产 isExportable=false 无法导出兜底"])
+                    "直读失败（\(readerError.map(errorDetail) ?? "未知")），且资产 isExportable=false 无法导出兜底"])
         }
         do {
-            let samples = try await exportAndRead(asset: asset, from: from, to: end)
-            return (samples, "AVAssetExportSession 导出时间段音频后读取（直读失败：\(readerError?.localizedDescription ?? "未知")）")
+            // 导出用全新独立资产，避免直读挂住的资产连带卡死导出
+            let exportAsset = AVURLAsset(url: url, options: options)
+            let samples = try await withTimeout(30, "AVAssetExportSession 导出兜底") {
+                try await exportAndRead(asset: exportAsset, from: from, to: end)
+            }
+            return (samples, "AVAssetExportSession 导出时间段音频后读取（直读失败：\(readerError.map(errorDetail) ?? "未知")）")
         } catch {
             throw NSError(domain: "prefetch", code: 13, userInfo: [
                 NSLocalizedDescriptionKey:
-                    "直读失败（\(readerError?.localizedDescription ?? "未知")）；导出兜底也失败（\(error.localizedDescription)）"])
+                    "直读失败（\(readerError.map(errorDetail) ?? "未知")）；导出兜底也失败（\(errorDetail(error))）"])
         }
     }
 
@@ -431,8 +537,8 @@ final class CaptionEngine: ObservableObject {
         }
         reader.add(output)
         guard reader.startReading() else {
-            throw reader.error ?? NSError(domain: "prefetch", code: 4, userInfo: [
-                NSLocalizedDescriptionKey: "reader.startReading()=false 且无 error"])
+            throw NSError(domain: "prefetch", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "reader.startReading()=false，reader.error=\(reader.error.map(errorDetail) ?? "nil")"])
         }
         var samples: [Float] = []
         while reader.status == .reading {
@@ -459,8 +565,8 @@ final class CaptionEngine: ObservableObject {
             }
         }
         if reader.status == .failed {
-            throw reader.error ?? NSError(domain: "prefetch", code: 5, userInfo: [
-                NSLocalizedDescriptionKey: "reader.status=.failed 且无 error"])
+            throw NSError(domain: "prefetch", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: "reader.status=.failed，reader.error=\(reader.error.map(errorDetail) ?? "nil")"])
         }
         return samples
     }
@@ -485,8 +591,8 @@ final class CaptionEngine: ObservableObject {
             session.exportAsynchronously { cont.resume() }
         }
         guard session.status == .completed else {
-            throw session.error ?? NSError(domain: "prefetch", code: 21, userInfo: [
-                NSLocalizedDescriptionKey: "导出 status=\(session.status.rawValue) 且无 error"])
+            throw NSError(domain: "prefetch", code: 21, userInfo: [
+                NSLocalizedDescriptionKey: "导出 status=\(session.status.rawValue)，export.error=\(session.error.map(errorDetail) ?? "nil")"])
         }
         let local = AVURLAsset(url: tmp)
         let seconds = try await local.load(.duration).seconds
@@ -504,14 +610,17 @@ final class CaptionEngine: ObservableObject {
         if shownTimelineId != entry.id {
             shownTimelineId = entry.id
             lines = [CaptionLine(original: entry.original, translated: entry.translated,
-                                 videoTime: entry.start, inferSeconds: entry.inferSeconds)]
+                                 videoTime: entry.start, endTime: entry.end,
+                                 inferSeconds: entry.inferSeconds)]
             if loggedTimelineIds.insert(entry.id).inserted {
                 addDebug(DebugEntry(id: entry.id, videoTime: entry.start,
                                     original: entry.original,
                                     translated: entry.translated,
                                     inferSeconds: entry.inferSeconds,
                                     displayLatencyMs: 0, source: "预识别",
-                                    contextUsed: entry.contextUsed))
+                                    contextUsed: entry.contextUsed,
+                                    sentenceEnd: entry.end,
+                                    windowStart: entry.windowStart))
             }
         } else if let translated = entry.translated, lines.first?.translated == nil {
             lines[0].translated = translated
@@ -668,12 +777,30 @@ final class CaptionEngine: ObservableObject {
         }
     }
 
-    /// 识别一段音频（实时与预识别共用），返回清洗后文本、推理耗时、是否带上下文。
+    /// 前句是否未完结：无句末标点，或以助词/接续词结尾
+    static func isIncompleteSentence(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = t.last else { return false }
+        if "。！？!?…」』）)".contains(last) { return false }
+        let particles = ["の", "は", "が", "を", "に", "へ", "と", "で", "も",
+                         "や", "な", "て", "し", "から", "けど", "ので", "、", "，"]
+        if particles.contains(where: { t.hasSuffix($0) }) { return true }
+        // 无句末标点的短句多半是碎片
+        return t.count <= 12
+    }
+
+    /// 相邻识别结果是否合并：间隔 <1.5s 且前句未完结
+    static func shouldMerge(prevText: String, prevEnd: Double, nextStart: Double) -> Bool {
+        let gap = nextStart - prevEnd
+        return gap < 1.5 && gap > -2.5 && isIncompleteSentence(prevText)
+    }
+
+    /// 识别一段音频（实时与预识别共用），返回 segment 列表（相对窗口起止）、推理耗时、是否带上下文。
     /// 上下文：上一句文本用 tokenizer 编码为 promptTokens 喂给解码器
     /// （WhisperKit 内部以 startOfPrevious 标记前置，等价 conditionOnPreviousText），
     /// 帮助专有名词与断句连贯；首句/seek 后无上下文。
     private func transcribeChunk(_ chunk: [Float],
-                                 context: String?) async -> (String, Double, Bool)? {
+                                 context: String?) async -> ([SegmentResult], Double, Bool)? {
         guard let whisper else { return nil }
         let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(chunk.count, 1)))
         guard rms > 0.005 else { return nil }
@@ -689,7 +816,7 @@ final class CaptionEngine: ObservableObject {
             temperatureFallbackCount: 0,
             detectLanguage: language == .auto,
             skipSpecialTokens: true,
-            withoutTimestamps: true,
+            withoutTimestamps: false, // 需要 segment 时间戳；标记靠 skipSpecialTokens+正则剥离
             promptTokens: promptTokens
         )
         // 注意：不要收紧 noSpeech/logProb/compression 阈值——会触发
@@ -699,50 +826,107 @@ final class CaptionEngine: ObservableObject {
         guard let results = try? await whisper.transcribe(audioArray: chunk, decodeOptions: options)
         else { return nil }
         let infer = Date().timeIntervalSince(start)
-        var text: String
+        var segments = results.flatMap(\.segments)
         if hallucinationFilter {
-            let segments = results.flatMap(\.segments).filter { segment in
+            segments = segments.filter { segment in
                 !(segment.noSpeechProb > 0.6 && segment.avgLogprob > -0.5)
                     && segment.noSpeechProb <= 0.85
             }
-            text = segments.isEmpty ? "" : segments.map(\.text).joined()
-            text = Self.stripHallucination(text)
-        } else {
-            text = Self.stripSpecialTokens(results.map(\.text).joined())
         }
-        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return nil }
-        return (text, infer, promptTokens != nil)
+        var cleaned: [SegmentResult] = segments.compactMap { segment in
+            let text = (hallucinationFilter
+                        ? Self.stripHallucination(segment.text)
+                        : Self.stripSpecialTokens(segment.text))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return nil }
+            return SegmentResult(text: text,
+                                 start: Double(segment.start),
+                                 end: Double(segment.end))
+        }
+        if cleaned.isEmpty {
+            // segment 全被过滤但整段文本可用时兜底一条（时间用整窗）
+            let whole = Self.stripHallucination(results.map(\.text).joined())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !whole.isEmpty, !whole.contains("[BLANK_AUDIO]") else { return nil }
+            cleaned = [SegmentResult(text: whole, start: 0, end: windowSeconds)]
+        }
+        return (cleaned, infer, promptTokens != nil)
     }
 
     private func processOnce() async {
         guard enabled, let whisper else { return }
+        _ = whisper
         lock.lock()
         guard buffer.count >= windowSamples else { lock.unlock(); return }
         let chunk = Array(buffer.prefix(windowSamples))
+        // 窗口在视频中的起始时间：缓冲首采样位置（无记录时用播放位置回推）
+        let windowStart = bufferStartVideoTime
+            ?? max(videoTimeProvider() - windowSeconds, 0)
         buffer.removeFirst(windowSamples - overlapSamples)
-        // 窗口音频结束的墙钟时刻近似：当前时刻减去窗口之后已缓冲的音频时长
+        if let start = bufferStartVideoTime {
+            bufferStartVideoTime = start + stepSeconds
+        }
         let extraSeconds = Double(max(buffer.count - overlapSamples, 0)) / Double(sampleRate)
         let chunkEndWall = Date().addingTimeInterval(-extraSeconds)
         lock.unlock()
 
-        let speechTime = max(videoTimeProvider() - windowSeconds, 0)
-        guard let (text0, infer, ctx) = await transcribeChunk(
+        guard let (segments, infer, ctx) = await transcribeChunk(
             chunk, context: contextEnabled ? lastRealtimeText : nil) else { return }
-        lastRealtimeText = text0
-        var text = text0
-        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return }
-        let recentTexts = (pending.suffix(2).map(\.line.original)
-                           + [lines.last?.original].compactMap { $0 })
-        if !recentTexts.contains(where: { Self.isSimilar($0, text) }) {
-            let line = CaptionLine(original: text, translated: nil,
-                                   videoTime: speechTime, inferSeconds: infer)
+        for seg in segments {
+            lastRealtimeText = seg.text
+            // 句子真实起止 = 窗口起始 + segment 相对时间
+            let sentenceStart = max(windowStart + seg.start, 0)
+            let sentenceEnd = max(windowStart + max(seg.end, seg.start), sentenceStart)
+            // 先上屏、后合并：能并入上一句就更新已显示/待显示的那条，不延迟
+            if mergeIntoPrevious(text: seg.text, start: sentenceStart, end: sentenceEnd) {
+                continue
+            }
+            let recentTexts = (pending.suffix(2).map(\.line.original)
+                               + [lines.last?.original].compactMap { $0 })
+            if recentTexts.contains(where: { Self.isSimilar($0, seg.text) }) { continue }
+            let line = CaptionLine(original: seg.text, translated: nil,
+                                   videoTime: sentenceStart, endTime: sentenceEnd,
+                                   inferSeconds: infer)
             pending.append((line, Date().addingTimeInterval(max(displayDelay, 0)), chunkEndWall))
-            addDebug(DebugEntry(id: line.id, videoTime: speechTime,
-                                original: text, translated: nil,
-                                inferSeconds: infer, contextUsed: ctx))
+            addDebug(DebugEntry(id: line.id, videoTime: sentenceStart,
+                                original: seg.text, translated: nil,
+                                inferSeconds: infer, contextUsed: ctx,
+                                sentenceEnd: sentenceEnd, windowStart: windowStart))
         }
         flushPending()
+    }
+
+    /// 把碎片并入上一句（pending 或已上屏 lines + 对应日志），译文清空待重译。
+    /// 返回 true 表示已合并，不再单独上屏。
+    private func mergeIntoPrevious(text: String, start: Double, end: Double) -> Bool {
+        func apply(id: UUID, mergedText: String) {
+            if let idx = debugLog.firstIndex(where: { $0.id == id }) {
+                debugLog[idx].original = mergedText
+                debugLog[idx].translated = nil
+                debugLog[idx].sentenceEnd = end
+            }
+        }
+        if let last = pending.last,
+           Self.shouldMerge(prevText: last.line.original, prevEnd: last.line.endTime,
+                            nextStart: start) {
+            let merged = last.line.original + text
+            pending[pending.count - 1].line.original = merged
+            pending[pending.count - 1].line.endTime = end
+            pending[pending.count - 1].line.translated = nil
+            apply(id: last.line.id, mergedText: merged)
+            return true
+        }
+        if let last = lines.last,
+           Self.shouldMerge(prevText: last.original, prevEnd: last.endTime,
+                            nextStart: start) {
+            let merged = last.original + text
+            lines[lines.count - 1].original = merged
+            lines[lines.count - 1].endTime = end
+            lines[lines.count - 1].translated = nil
+            lines[lines.count - 1].shownAt = Date() // 合并后延长停留
+            apply(id: last.id, mergedText: merged)
+            return true
+        }
+        return false
     }
 }

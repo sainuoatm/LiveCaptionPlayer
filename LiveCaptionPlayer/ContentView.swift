@@ -146,7 +146,7 @@ struct ContentView: View {
                     for line in captions.lines where line.translated == nil {
                         if seen.insert(line.id).inserted { pending.append((line.id, line.original)) }
                     }
-                    for entry in captions.debugLog where entry.translated == nil {
+                    for entry in captions.debugLog where entry.translated == nil && entry.source != "系统" {
                         if seen.insert(entry.id).inserted { pending.append((entry.id, entry.original)) }
                     }
                     // 预识别时间线提前翻译，播放到时译文已就绪
