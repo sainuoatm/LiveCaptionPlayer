@@ -36,6 +36,7 @@ struct ContentView: View {
     @AppStorage("prefetchOn") private var prefetchOn = true
     @AppStorage("prefetchAhead") private var prefetchAhead = 30.0
     @AppStorage("windowSeconds") private var windowSeconds = 4.0
+    @AppStorage("windowManual") private var windowManual = false
     @AppStorage("contextOn") private var contextOn = true
     @AppStorage("translationEngine") private var translationEngineRaw =
         TranslationEngine.googleFirst.rawValue
@@ -72,7 +73,8 @@ struct ContentView: View {
     private var settingsSignature: String {
         [String(captionsOn), String(hallucinationFilter), languageRaw,
          String(captionDelay), String(keepCount), String(prefetchOn),
-         String(prefetchAhead), String(windowSeconds), String(contextOn)]
+         String(prefetchAhead), String(windowSeconds), String(windowManual), String(contextOn),
+         translationEngineRaw, displayModeRaw]
             .joined(separator: "|")
     }
 
@@ -156,64 +158,51 @@ struct ContentView: View {
                 target: Locale.Language(identifier: "zh-Hans")
             ) { session in
                 try? await session.prepareTranslation()
-                // 已尝试过 Google 的句子（id -> 当时原文，原文被合并改写后可重试）
-                var googleAttempted: [UUID: String] = [:]
+                // 已处理完翻译的句子（id -> 当时原文，原文被合并改写后可重试）。
+                // 规则（花花 2026-12-21）：Google 译文回来才上屏译文，原文可先显示；
+                // Google 失败/超时/限流才用苹果兜底一次，不再二次替换，画面不跳。
+                var resolved: [UUID: String] = [:]
                 while !Task.isCancelled {
                     let googleFirst = translationEngineRaw
                         == TranslationEngine.googleFirst.rawValue
-                    // 显示中的句子 + 日志里还没译的（已被新句替换的也要补译进日志）
-                    // + 预识别时间线提前翻译，播放到时译文已就绪。
-                    // Google 优先时，已有苹果译文但还没试过 Google 的也算待处理
                     var seen = Set<UUID>()
-                    var pending: [(id: UUID, original: String, hasTranslation: Bool)] = []
+                    var pending: [(id: UUID, original: String)] = []
                     func consider(id: UUID, original: String,
-                                  translated: String?, source: String?) {
+                                  translated: String?) {
                         guard seen.insert(id).inserted else { return }
-                        let needsApple = translated == nil
-                        let needsGoogle = googleFirst && source != "Google"
-                            && googleAttempted[id] != original
-                        if needsApple || needsGoogle {
-                            pending.append((id, original, translated != nil))
+                        if translated == nil && resolved[id] != original {
+                            pending.append((id, original))
                         }
                     }
                     for line in captions.lines {
                         consider(id: line.id, original: line.original,
-                                 translated: line.translated,
-                                 source: line.translatedSource)
+                                 translated: line.translated)
                     }
                     for entry in captions.debugLog where entry.source != "系统" {
                         consider(id: entry.id, original: entry.original,
-                                 translated: entry.translated,
-                                 source: entry.translatedSource)
+                                 translated: entry.translated)
                     }
                     for entry in captions.timeline {
                         consider(id: entry.id, original: entry.original,
-                                 translated: entry.translated,
-                                 source: entry.translatedSource)
+                                 translated: entry.translated)
                     }
                     for line in pending {
-                        // Google 异步请求，不阻塞上屏；回来后替换苹果译文。
-                        // 失败/超时/限流返回 nil，保留苹果译文兜底
-                        if googleFirst, googleAttempted[line.id] != line.original {
-                            googleAttempted[line.id] = line.original
-                            let id = line.id, original = line.original
-                            Task { @MainActor in
-                                if let text = await GoogleTranslator.shared
-                                    .translate(original) {
-                                    captions.applyTranslation(
-                                        id: id, translated: text, source: "Google")
-                                }
-                            }
+                        resolved[line.id] = line.original
+                        if googleFirst,
+                           let text = await GoogleTranslator.shared
+                               .translate(line.original) {
+                            captions.applyTranslation(
+                                id: line.id, translated: text, source: "Google")
+                            continue
                         }
-                        // 苹果译文先上屏（本地快），Google 回来再替换
-                        if !line.hasTranslation,
-                           let response = try? await session.translate(line.original) {
+                        // Google 失败/超时/限流（或仅苹果模式）：苹果兜底一次
+                        if let response = try? await session.translate(line.original) {
                             captions.applyTranslation(id: line.id,
                                                       translated: response.targetText,
                                                       source: "苹果")
                         }
                     }
-                    if googleAttempted.count > 1000 { googleAttempted.removeAll() }
+                    if resolved.count > 1000 { resolved.removeAll() }
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
             }
@@ -770,10 +759,16 @@ struct ContentView: View {
                         Text("30 秒").tag(30.0)
                         Text("60 秒").tag(60.0)
                     }
-                    Picker("识别窗口", selection: $windowSeconds) {
-                        Text("3 秒（延迟低，误听多）").tag(3.0)
-                        Text("4 秒（默认）").tag(4.0)
-                        Text("6 秒（更准，延迟高）").tag(6.0)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack { Text("识别窗口")
+                            Slider(value: Binding(get: { windowSeconds },
+                                              set: { windowSeconds = $0
+                                                     windowManual = true }),
+                                   in: 2...10, step: 0.5)
+                            Text(String(format: "%.1f秒", windowSeconds))
+                                .monospacedDigit() }
+                        Text("快模型（SenseVoice/Zipformer）建议 6 秒长句更完整；慢模型（kotoba 原版/Qwen3）窗口即段长，建议 10 秒；改动即时生效")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                     Toggle("上下文识别（上一句喂给下一窗口）", isOn: $contextOn)
                     Picker("显示模式", selection: $displayModeRaw) {
@@ -878,7 +873,11 @@ struct ContentView: View {
         captions.prefetchEnabled = prefetchOn
         captions.prefetchAhead = prefetchAhead
         captions.windowSeconds = windowSeconds
+        captions.windowManuallySet = windowManual
         captions.contextEnabled = contextOn
+        captions.translationEngineName = translationEngineRaw
+        captions.displayModeName = displayModeRaw
+        captions.logEnvironmentChange()
         captions.resumePrefetchIfNeeded()
     }
 

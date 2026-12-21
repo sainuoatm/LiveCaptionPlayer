@@ -275,12 +275,50 @@ final class CaptionEngine: ObservableObject {
     private let sampleRate = 16000
     /// 识别窗口长度（秒），设置可选 3/4/6，默认 4（3 秒误听明显增多）
     var windowSeconds: Double = 4
-    /// 步进 = 窗口一半（4 秒窗每 2 秒推理一次，相邻窗口重叠一半音频）
-    var stepSeconds: Double { windowSeconds / 2 }
-    private var windowSamples: Int { Int(Double(sampleRate) * windowSeconds) }
+    /// 窗口时长手动可调 2-10s（设置滑杆，步进 0.5s），快慢模型都生效：
+    /// 慢模型（未量化 kotoba/Qwen3）整段策略下窗口即段长、不重叠；
+    /// 快模型步进=窗口一半。改动即时生效（下一窗起）并记环境日志。
+    /// 用户是否手动调过窗口；未调过时按模型给推荐值（慢 10s/快 sherpa 6s）
+    var windowManuallySet = false
+    var effectiveWindowSeconds: Double {
+        if windowManuallySet { return min(max(windowSeconds, 2), 10) }
+        if isSlowModel { return 10 }
+        if loadedModel == .senseVoice || loadedModel == .reazon { return 6 }
+        return min(max(windowSeconds, 2), 10)
+    }
+    var isSlowModel: Bool { loadedModel == .kotoba || loadedModel == .qwen3 }
+    var stepSeconds: Double {
+        isSlowModel ? effectiveWindowSeconds : effectiveWindowSeconds / 2
+    }
+    private var windowSamples: Int { Int(Double(sampleRate) * effectiveWindowSeconds) }
     private var overlapSamples: Int { windowSamples - Int(Double(sampleRate) * stepSeconds) }
     /// 上下文识别：上一句文本经 promptTokens 喂给下一窗口（默认开）
     var contextEnabled = true
+    /// 环境信息（日志头/变更行用，由 ContentView.applySettings 同步）
+    var translationEngineName = "Google 优先（苹果兜底）"
+    var displayModeName = "双语"
+    private var lastEnvironmentSignature = ""
+    var environmentLine: String {
+        let info = Bundle.main.infoDictionary
+        let ver = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "App v\(ver)(\(build)) 模型=\(loadedModel?.displayName ?? "未加载")"
+            + " 窗口=\(String(format: "%.0f", effectiveWindowSeconds))s"
+            + " 步进=\(String(format: "%.1f", stepSeconds))s"
+            + " 预识别=\(prefetchEnabled ? "开/提前\(Int(prefetchAhead))s" : "关")"
+            + " 翻译=\(translationEngineName) 语言=\(language.rawValue)"
+            + " 幻听过滤=\(hallucinationFilter ? "开" : "关")"
+            + " 上下文=\(contextEnabled ? "开" : "关") 字幕=\(displayModeName)"
+    }
+    /// 配置/模型变化时补一行环境变更日志（签名相同不重复记）
+    func logEnvironmentChange() {
+        let line = environmentLine
+        guard line != lastEnvironmentSignature else { return }
+        lastEnvironmentSignature = line
+        addDebug(DebugEntry(id: UUID(), videoTime: videoTimeProvider(),
+                            original: "[环境变更：\(line)]", translated: nil,
+                            inferSeconds: 0, source: "系统"))
+    }
     private var lastRealtimeText: String?
     /// 识别原始结果日志计数（只记前若干次与异常情况，避免刷屏）
     private var rawTranscribeLogCount = 0
@@ -320,6 +358,7 @@ final class CaptionEngine: ObservableObject {
                 ))
                 sherpa = nil
                 loadedModel = model
+                logEnvironmentChange()
                 activeModel = model
                 modelState = .ready
                 refreshModelSizes()
@@ -359,6 +398,7 @@ final class CaptionEngine: ObservableObject {
             ))
             sherpa = nil
             loadedModel = model
+                logEnvironmentChange()
             activeModel = model
             modelState = .ready
             refreshModelSizes()
@@ -425,6 +465,7 @@ final class CaptionEngine: ObservableObject {
         sherpa = recognizer
         whisper = nil
         loadedModel = model
+                logEnvironmentChange()
         activeModel = model
         modelState = .ready
         refreshModelSizes()
@@ -964,7 +1005,7 @@ final class CaptionEngine: ObservableObject {
         prefetchLoopRunning = true
         // 触发即记日志，绝不静默：后续启用/失败/等待原因都会再记
         addSystemLog(key: "prefetch-trigger-\(trigger)",
-                     message: "[预识别已触发#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(prefetchAhead))s 模型就绪=\(isReady) 字幕开=\(enabled) url=\(asset.url.lastPathComponent)]")
+                     message: "[预识别已触发#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(prefetchAhead))s 窗口=\(String(format: "%.0f", effectiveWindowSeconds))s 模型=\(loadedModel?.displayName ?? "未加载") 模型就绪=\(isReady) 字幕开=\(enabled) url=\(asset.url.lastPathComponent)]")
         // 独立非结构化任务存放在引擎里，不随 SwiftUI 视图生命周期取消；
         // 模型未就绪时循环内等待，不取消后重触发
         prefetchTask = Task.detached(priority: .utility) { [weak self] in
@@ -1062,9 +1103,10 @@ final class CaptionEngine: ObservableObject {
                 // Whisper 编码器固定 30s mel，4s 窗与 10s 整段单次成本相近，
                 // 故慢模型整段（10s）一次识别、不重叠步进，调用数降到 1/5，
                 // 才能跟上播放；快模型保持 4s 窗/2s 步进的细粒度时间戳
-                let slowModel = loadedModel == .kotoba || loadedModel == .qwen3
-                let chunkSeconds = slowModel ? segSeconds : windowSeconds
-                let chunkStep = slowModel ? segSeconds : stepSeconds
+                let slowModel = isSlowModel
+                // 慢模型窗口即段长（手动可调，默认设置 4s 时建议调到 10s 整段）
+                let chunkSeconds = min(effectiveWindowSeconds, segSeconds)
+                let chunkStep = slowModel ? chunkSeconds : stepSeconds
                 var offset = 0.0
                 while offset + 1.5 <= segSeconds {
                     if loopId != prefetchLoopId || epoch != prefetchEpoch {
@@ -1220,13 +1262,78 @@ final class CaptionEngine: ObservableObject {
         }
     }
 
-    /// 提前读音频：先用独立 AVURLAsset + AVAssetReader 直读，
-    /// 失败再用 AVAssetExportSession 导出该时间段音频后本地读取。
-    /// 返回 16kHz 单声道 Float32 采样与实际走的路径说明。
+    /// 本地下载缓存：同一 URL 只下载一次（detached 任务，seek/epoch 变化不取消）
+    private nonisolated static let downloadLock = NSLock()
+    private nonisolated(unsafe) static var downloadTasks: [String: Task<URL, Error>] = [:]
+
+    private nonisolated static func downloadToCache(url: URL,
+                                                    headers: [String: String]) async throws -> URL {
+        let key = url.absoluteString
+        downloadLock.lock()
+        if let task = downloadTasks[key] {
+            downloadLock.unlock()
+            return try await task.value
+        }
+        let task = Task.detached(priority: .utility) { () throws -> URL in
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 600
+            for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+            let (tmp, response) = try await URLSession.shared.download(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                throw NSError(domain: "prefetch", code: 40, userInfo: [
+                    NSLocalizedDescriptionKey: "下载 HTTP \(http.statusCode)"])
+            }
+            let size = (try? FileManager.default.attributesOfItem(
+                atPath: tmp.path)[.size] as? Int64) ?? 0
+            if size > 800_000_000 {
+                throw NSError(domain: "prefetch", code: 41, userInfo: [
+                    NSLocalizedDescriptionKey: "文件过大 \(size / 1_000_000)MB，跳过整片下载"])
+            }
+            let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("prefetch-cache-\(abs(key.hashValue)).\(ext)")
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: tmp, to: dest)
+            return dest
+        }
+        downloadTasks[key] = task
+        downloadLock.unlock()
+        do { return try await task.value } catch {
+            downloadLock.lock(); downloadTasks[key] = nil; downloadLock.unlock()
+            throw error
+        }
+    }
+
+    /// 提前读音频（非 HLS）：远程 AVURLAsset 与播放器同 URL 时 Reader/导出
+    /// 常报 -11838 操作已停止（资源争用+远程 timeRange 不可靠），故优先
+    /// URLSession 整片下载到本地缓存再 Reader 读段；失败逐级兜底：
+    /// 远程 Reader 直读 → ExportSession 导出。每步失败原因都进日志。
     private nonisolated static func readAudio(url: URL, options: [String: Any],
                                               from: Double, to: Double)
         async throws -> (samples: [Float], path: String) {
-        // 关键：新建独立资产，不能复用 AVPlayerItem 正在播放的资产
+        let headers = options["AVURLAssetHTTPHeaderFieldsKey"] as? [String: String] ?? [:]
+        var failures: [String] = []
+        // 1) 本地缓存文件读段（最可靠）
+        if !url.isFileURL {
+            do {
+                let local = try await downloadToCache(url: url, headers: headers)
+                let asset = AVURLAsset(url: local)
+                let duration = try await asset.load(.duration).seconds
+                let end = duration.isFinite && duration > 0 ? min(to, duration) : to
+                guard end > from else { return ([], "已到片尾") }
+                let samples = try await readWithReader(asset: asset, from: from, to: end)
+                if !samples.isEmpty {
+                    let mb = ((try? FileManager.default.attributesOfItem(
+                        atPath: local.path)[.size] as? Int64) ?? 0) / 1_000_000
+                    return (samples, "URLSession 下载本地缓存（\(mb)MB）+Reader 读段")
+                }
+                failures.append("本地缓存读到 0 采样")
+            } catch {
+                if error is CancellationError { throw error }
+                failures.append("下载本地缓存失败：\(errorDetail(error))")
+            }
+        }
+        // 2) 远程独立资产 Reader 直读
         let asset = AVURLAsset(url: url, options: options)
         let (duration, isReadable, isExportable) = try await withTimeout(15, "资产属性加载") {
             let d = try await asset.load(.duration).seconds
@@ -1236,45 +1343,40 @@ final class CaptionEngine: ObservableObject {
         }
         let end = duration.isFinite && duration > 0 ? min(to, duration) : to
         guard end > from else { return ([], "已到片尾") }
-        var readerError: Error?
         if isReadable {
             do {
                 let samples = try await withTimeout(20, "AVAssetReader 直读") {
                     try await readWithReader(asset: asset, from: from, to: end)
                 }
                 if !samples.isEmpty {
-                    return (samples, "AVAssetReader 独立资产直读")
+                    return (samples, "AVAssetReader 独立资产直读（\(failures.joined(separator: "；"))）")
                 }
-                readerError = NSError(domain: "prefetch", code: 10, userInfo: [
-                    NSLocalizedDescriptionKey: "AVAssetReader 读到 0 个采样"])
+                failures.append("远程 Reader 读到 0 采样")
             } catch {
-                readerError = error
+                if error is CancellationError { throw error }
+                failures.append("远程 Reader 失败：\(errorDetail(error))")
             }
         } else {
-            readerError = NSError(domain: "prefetch", code: 11, userInfo: [
-                NSLocalizedDescriptionKey: "资产 isReadable=false（如 HLS 流）"])
+            failures.append("资产 isReadable=false")
         }
-        // 任务已被取消（换视频）就直接抛取消，不要再走导出兜底——
-        // 导出会跟着被停止报 -11838，掩盖真正的取消原因
         if Task.isCancelled { throw CancellationError() }
-        if let readerError, readerError is CancellationError { throw readerError }
-        // 兜底：导出该时间段音频到临时文件，再本地读取
+        // 3) 导出兜底
         guard isExportable else {
             throw NSError(domain: "prefetch", code: 12, userInfo: [
                 NSLocalizedDescriptionKey:
-                    "直读失败（\(readerError.map(errorDetail) ?? "未知")），且资产 isExportable=false 无法导出兜底"])
+                    failures.joined(separator: "；") + "；isExportable=false 无法导出"])
         }
         do {
-            // 导出用全新独立资产，避免直读挂住的资产连带卡死导出
             let exportAsset = AVURLAsset(url: url, options: options)
             let samples = try await withTimeout(30, "AVAssetExportSession 导出兜底") {
                 try await exportAndRead(asset: exportAsset, from: from, to: end)
             }
-            return (samples, "AVAssetExportSession 导出时间段音频后读取（直读失败：\(readerError.map(errorDetail) ?? "未知")）")
+            return (samples, "ExportSession 导出读段（\(failures.joined(separator: "；"))）")
         } catch {
             throw NSError(domain: "prefetch", code: 13, userInfo: [
                 NSLocalizedDescriptionKey:
-                    "直读失败（\(readerError.map(errorDetail) ?? "未知")）；导出兜底也失败（\(errorDetail(error))）"])
+                    failures.joined(separator: "；")
+                    + "；导出兜底失败：\(errorDetail(error))"])
         }
     }
 
@@ -1509,14 +1611,12 @@ final class CaptionEngine: ObservableObject {
     }
 
     /// 统一回填译文：时间线 + 日志 + 当前显示行。
-    /// Google 译文回来替换苹果译文时走这里；已是 Google 译文则不被苹果覆盖。
+    /// 已有译文绝不二次替换（原文被合并改写时会先清译文，再走新一轮）。
     func applyTranslation(id: UUID, translated: String, source: String) {
-        if source != "Google" {
-            if let e = timeline.first(where: { $0.id == id }),
-               e.translatedSource == "Google" { return }
-            if let d = debugLog.first(where: { $0.id == id }),
-               d.translatedSource == "Google" { return }
-        }
+        if let e = timeline.first(where: { $0.id == id }),
+           e.translated != nil { return }
+        if let d = debugLog.first(where: { $0.id == id }),
+           d.translated != nil { return }
         noteTimelineTranslation(id: id, translated: translated, source: source)
         for idx in lines.indices
         where lines[idx].id == id || shownTimelineId == id {
@@ -1676,7 +1776,8 @@ final class CaptionEngine: ObservableObject {
     }
 
     var debugLogText: String {
-        (["# LiveCaptionPlayer 调试日志（时间戳为语音在视频中的近似位置）"]
+        (["# LiveCaptionPlayer 调试日志（时间戳为语音在视频中的近似位置）",
+          "# 环境：\(environmentLine)"]
             + debugLog.sorted { $0.videoTime < $1.videoTime }.map(\.text))
             .joined(separator: "\n")
     }
@@ -1705,6 +1806,11 @@ final class CaptionEngine: ObservableObject {
             let range = NSRange(text.startIndex..., in: text)
             text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
         }
+        // 符号残留剥离：《〈〉》【】「」『』等成对符号只去符号留内容
+        text = text.filter { !"《〈〉》【】「」『』〈〉«»‹›".contains($0) }
+        // 音乐段典型幻听短语（Zipformer/Whisper 都会冒）
+        let musicPhrases = ["目を澄ました", "目を覚ましたかい", "遠目を澄ま"]
+        if musicPhrases.contains(where: { text.contains($0) }) { return "" }
         let blacklist = ["音楽", "エンディング", "オープニング", "BGM",
                          "ご視聴ありがとうございました", "チャンネル登録",
                          "字幕", "拍手", "笑い声", "Music", "music"]
@@ -1799,6 +1905,21 @@ final class CaptionEngine: ObservableObject {
     static func stripInternalRepeat(_ text: String) -> String {
         let chars = Array(text)
         guard chars.count >= 8 else { return text }
+        // 句尾半句重复：子串（≥4字）在其后不远处再次出现且第二次之后只剩
+        // 残渣，如「美しい眺めだったいい眺めだった」→「美しい眺めだった」
+        for len in stride(from: min(12, chars.count / 2), through: 4, by: -1) {
+            for i in 0...(chars.count - len) {
+                let unit = Array(chars[i..<(i + len)])
+                var j = i + len
+                while j + len <= chars.count && j <= i + len + 3 {
+                    if Array(chars[j..<(j + len)]) == unit,
+                       chars.count - (j + len) <= 3 {
+                        return String(chars[..<(i + len)])
+                    }
+                    j += 1
+                }
+            }
+        }
         // 重复单元长度 4...16，且重复后剩余至少 2 字
         for len in stride(from: min(16, chars.count / 2), through: 4, by: -1) {
             let unit = Array(chars[0..<len])
@@ -1835,6 +1956,30 @@ final class CaptionEngine: ObservableObject {
             let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 }
                            / Float(max(chunk.count, 1)))
             guard rms > 0.005 else { return nil }
+            // VAD/能量门限：50ms 帧分析。活跃帧占比太低（大段静音里一点响动）
+            // 或能量恒定无停顿（纯音乐/BGM 段，语音必有停顿与起伏）时跳过，
+            // 压音乐段幻听。仅幻听过滤开时生效。
+            if hallucinationFilter {
+                let frame = sampleRate / 20
+                var frameRMS: [Float] = []
+                var idx = 0
+                while idx + frame <= chunk.count {
+                    let seg = chunk[idx..<(idx + frame)]
+                    frameRMS.append(sqrt(seg.reduce(Float(0)) { $0 + $1 * $1 }
+                                         / Float(frame)))
+                    idx += frame
+                }
+                if frameRMS.count >= 20 {
+                    let active = frameRMS.filter { $0 > 0.01 }.count
+                    let activeRatio = Double(active) / Double(frameRMS.count)
+                    let peak = frameRMS.max() ?? 0
+                    let crest = rms > 0 ? peak / rms : 0
+                    if activeRatio < 0.15 { return nil }
+                    if activeRatio > 0.97 && crest < 1.8 && rms > 0.03 {
+                        return nil
+                    }
+                }
+            }
             let start = Date()
             let text = await Task.detached(priority: .userInitiated) {
                 sherpa.decode(samples: chunk, sampleRate: 16000).text
@@ -1946,7 +2091,7 @@ final class CaptionEngine: ObservableObject {
             guard !whole.isEmpty, !whole.contains("[BLANK_AUDIO]") else {
                 logRawTranscribe("整段文本为空/BLANK_AUDIO，无字幕输出", force: true); return nil
             }
-            cleaned = [SegmentResult(text: whole, start: 0, end: windowSeconds)]
+            cleaned = [SegmentResult(text: whole, start: 0, end: effectiveWindowSeconds)]
         }
         return (cleaned, infer, promptTokens != nil)
     }
@@ -1958,7 +2103,7 @@ final class CaptionEngine: ObservableObject {
         let chunk = Array(buffer.prefix(windowSamples))
         // 窗口在视频中的起始时间：缓冲首采样位置（无记录时用播放位置回推）
         let windowStart = bufferStartVideoTime
-            ?? max(videoTimeProvider() - windowSeconds, 0)
+            ?? max(videoTimeProvider() - effectiveWindowSeconds, 0)
         buffer.removeFirst(windowSamples - overlapSamples)
         if let start = bufferStartVideoTime {
             bufferStartVideoTime = start + stepSeconds
