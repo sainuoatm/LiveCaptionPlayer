@@ -406,9 +406,10 @@ final class HLSAudioSource: @unchecked Sendable {
     }
 
     private static func decryptAES128CBC(_ data: Data, key: Data, iv: Data) throws -> Data {
-        var out = Data(count: data.count + kCCBlockSizeAES128)
+        let capacity = data.count + kCCBlockSizeAES128
+        var out = [UInt8](repeating: 0, count: capacity)
         var outLength = 0
-        let status = out.withUnsafeMutableBytes { outBytes in
+        let status = out.withUnsafeMutableBufferPointer { outBytes in
             data.withUnsafeBytes { dataBytes in
                 key.withUnsafeBytes { keyBytes in
                     iv.withUnsafeBytes { ivBytes in
@@ -417,7 +418,7 @@ final class HLSAudioSource: @unchecked Sendable {
                                 keyBytes.baseAddress, kCCKeySizeAES128,
                                 ivBytes.baseAddress,
                                 dataBytes.baseAddress, data.count,
-                                outBytes.baseAddress, out.count, &outLength)
+                                outBytes.baseAddress, capacity, &outLength)
                     }
                 }
             }
@@ -426,8 +427,7 @@ final class HLSAudioSource: @unchecked Sendable {
             throw HLSError(code: 16,
                            message: "AES-128 解密失败（CCCrypt status=\(status)，密钥或 IV 可能不对）")
         }
-        out.count = outLength
-        return out
+        return Data(out.prefix(outLength))
     }
 
     // MARK: - TS / ADTS 解析
