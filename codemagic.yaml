@@ -1,0 +1,36 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Subly unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate project
+        script: xcodegen generate
+      - name: Build (no signing)
+        script: |
+          xcodebuild -project LiveCaptionPlayer.xcodeproj \
+            -scheme LiveCaptionPlayer \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+      - name: Package unsigned IPA
+        script: |
+          APP=$(find build -name "LiveCaptionPlayer.app" -path "*Release-iphoneos*" | head -1)
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r Subly-unsigned.ipa Payload
+          unzip -l Subly-unsigned.ipa | grep -q "Payload/LiveCaptionPlayer.app/" || { echo "IPA structure invalid"; exit 1; }
+    artifacts:
+      - Subly-unsigned.ipa
