@@ -171,6 +171,10 @@ final class CaptionEngine: ObservableObject {
     /// 不能与 AVPlayerItem 共用同一资产（Reader 读正在播放的资产会失败）
     private var prefetchURL: URL?
     private var prefetchOptions: [String: Any] = [:]
+    private var prefetchHeaders: [String: String] = [:]
+    /// HLS 分片管线（加密 HLS 无音频轨、Reader 读不了时走这条）；
+    /// 换视频时重建，同一视频复用（分片/密钥缓存都在里面）
+    private var hlsSource: HLSAudioSource?
     private var lastPrefetchURLString: String?
     /// 系统提示去重：同类只记一次（换视频时清空）
     private var systemLogKeys = Set<String>()
@@ -372,10 +376,15 @@ final class CaptionEngine: ObservableObject {
         // AVURLAsset 没有公开 options 属性，请求头由播放器显式传入
         prefetchOptions = headers.isEmpty
             ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        prefetchHeaders = headers
         let sameVideo = lastPrefetchURLString == asset.url.absoluteString
         if !sameVideo {
             lastPrefetchURLString = asset.url.absoluteString
             systemLogKeys.removeAll()
+            // HLS 走分片下载管线（同时解决预识别与实时捕获）；
+            // 非 HLS 保持 AVAssetReader 原路径
+            hlsSource = HLSAudioSource.isHLS(asset.url)
+                ? HLSAudioSource(url: asset.url, headers: headers) : nil
         }
         prefetchFrom = from
         lastPrefetchText = nil
@@ -472,8 +481,16 @@ final class CaptionEngine: ObservableObject {
                 }
                 addSystemLog(key: "prefetch-reading-\(loopId)-\(epoch)",
                              message: "[预识别读取中：\(String(format: "%.1f", segStart))-\(String(format: "%.1f", segEnd))s 音频]")
-                let (samples, path) = try await Self.readAudio(
-                    url: url, options: prefetchOptions, from: segStart, to: segEnd)
+                let (samples, path): ([Float], String)
+                if let hlsSource {
+                    // HLS：分片下载+AES-128 解密+AAC 解码（seek 时
+                    // coveredUntil 已跳到新位置，这里按新位置取分片）
+                    samples = try await hlsSource.fetchSamples(from: segStart, to: segEnd)
+                    path = "HLS 分片管线（m3u8 解析+分片下载+AES-128 解密+AAC 解码）"
+                } else {
+                    (samples, path) = try await Self.readAudio(
+                        url: url, options: prefetchOptions, from: segStart, to: segEnd)
+                }
                 // 读取期间 seek/换视频：结果丢弃，coveredUntil 已被新触发
                 // 设为新目标，下一轮从新位置读；不把取消/过期记为失败
                 guard loopId == prefetchLoopId, epoch == prefetchEpoch else { continue }
@@ -534,6 +551,16 @@ final class CaptionEngine: ObservableObject {
                     continue
                 }
                 let ns = error as NSError
+                // HLS 分片/密钥下载等瞬时错误：同段重试一次再放弃
+                if let hlsError = error as? HLSError, hlsError.transient {
+                    segmentRetries += 1
+                    if segmentRetries <= 1 {
+                        addSystemLog(key: "prefetch-retry-\(loopId)-\(epoch)",
+                                     message: "[HLS 分片读取失败，同段重试一次：\(hlsError.message)]")
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        continue
+                    }
+                }
                 // -11838 操作已停止多为读取被系统/超时打断，同段重试一次再放弃
                 if ns.code == -11838 || ns.localizedDescription.contains("-11838") {
                     segmentRetries += 1
@@ -554,6 +581,7 @@ final class CaptionEngine: ObservableObject {
 
     /// 错误原文（domain/code/描述），方便真机日志定位
     nonisolated static func errorDetail(_ error: Error) -> String {
+        if let hlsError = error as? HLSError { return hlsError.description }
         let ns = error as NSError
         return "\(ns.domain) code=\(ns.code) \(ns.localizedDescription)"
     }
