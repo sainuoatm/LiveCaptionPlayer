@@ -1,0 +1,112 @@
+import Foundation
+import Security
+
+/// DeepL API 翻译：日→中。key 存 Keychain，不进日志。
+/// Free key 以 :fx 结尾走 api-free.deepl.com，Pro 走 api.deepl.com。
+/// 无 key / 失败 / 超时返回 nil，调用方走 Google、苹果兜底。
+actor DeepLTranslator {
+    static let shared = DeepLTranslator()
+
+    private var cache: [String: String] = [:]
+    private var cooldownUntil: Date?
+    private var consecutiveFailures = 0
+
+    func translate(_ text: String) async -> (text: String?, failure: String?) {
+        let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return (nil, "空文本") }
+        guard let apiKey = DeepLKeychain.load(), !apiKey.isEmpty else {
+            return (nil, "DeepL未填key")
+        }
+        if let hit = cache[key] { return (hit, nil) }
+        if let cooldownUntil, Date() < cooldownUntil {
+            let remain = Int(cooldownUntil.timeIntervalSinceNow)
+            return (nil, "DeepL冷却中（剩余\(remain)s）")
+        }
+        let host = apiKey.hasSuffix(":fx") ? "api-free.deepl.com" : "api.deepl.com"
+        var req = URLRequest(url: URL(string: "https://\(host)/v2/translate")!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 5
+        req.setValue("DeepL-Auth-Key \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "text": [key],
+            "source_lang": "JA",
+            "target_lang": "ZH-HANS",
+        ])
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                registerFailure()
+                return (nil, "DeepL HTTP \(code)")
+            }
+            struct Resp: Decodable {
+                struct T: Decodable { let text: String }
+                let translations: [T]
+            }
+            let decoded = try JSONDecoder().decode(Resp.self, from: data)
+            guard let text = decoded.translations.first?.text, !text.isEmpty else {
+                registerFailure()
+                return (nil, "DeepL返回为空")
+            }
+            cache[key] = text
+            if cache.count > 500 { cache.removeAll() }
+            consecutiveFailures = 0
+            return (text, nil)
+        } catch {
+            registerFailure()
+            return (nil, "DeepL请求失败/超时")
+        }
+    }
+
+    private func registerFailure() {
+        consecutiveFailures += 1
+        if consecutiveFailures >= 3 {
+            cooldownUntil = Date().addingTimeInterval(60)
+            consecutiveFailures = 0
+        }
+    }
+}
+
+/// DeepL API key 的 Keychain 存取（不进 UserDefaults/日志）
+enum DeepLKeychain {
+    private static let service = "com.huahua.LiveCaptionPlayer.deepl"
+    private static let account = "apiKey"
+
+    static func save(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        delete()
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    static func load() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func delete() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}

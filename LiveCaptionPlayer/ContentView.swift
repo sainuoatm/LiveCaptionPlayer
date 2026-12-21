@@ -10,6 +10,7 @@ enum CaptionPosition: String, CaseIterable, Identifiable {
 }
 
 enum TranslationEngine: String, CaseIterable, Identifiable {
+    case deeplFirst = "DeepL 优先（Google/苹果兜底）"
     case googleFirst = "Google 优先（苹果兜底）"
     case appleOnly = "仅苹果（离线）"
     var id: String { rawValue }
@@ -22,6 +23,8 @@ struct ContentView: View {
     @StateObject private var browser = BrowserViewModel()
     @StateObject private var updateChecker = UpdateChecker()
     @State private var copiedUpdateLink = false
+    @State private var deeplKeyInput = ""
+    @State private var deeplKeySaved = DeepLKeychain.load() != nil
     @State private var showFileImporter = false
     @State private var localFiles: [LocalFile] = []
     @State private var shareItem: ShareItem?
@@ -185,7 +188,9 @@ struct ContentView: View {
                 // Google 失败/超时/限流才用苹果兜底一次，不再二次替换，画面不跳。
                 var resolved: [UUID: String] = [:]
                 while !Task.isCancelled {
-                    let googleFirst = translationEngineRaw
+                    let deeplFirst = translationEngineRaw
+                        == TranslationEngine.deeplFirst.rawValue
+                    let googleFirst = deeplFirst || translationEngineRaw
                         == TranslationEngine.googleFirst.rawValue
                     var seen = Set<UUID>()
                     var pending: [(id: UUID, original: String)] = []
@@ -211,6 +216,16 @@ struct ContentView: View {
                     for line in pending {
                         resolved[line.id] = line.original
                         var fallbackReason: String?
+                        if deeplFirst {
+                            let result = await DeepLTranslator.shared
+                                .translate(line.original)
+                            if let text = result.text {
+                                captions.applyTranslation(
+                                    id: line.id, translated: text, source: "DeepL")
+                                continue
+                            }
+                            fallbackReason = result.failure
+                        }
                         if googleFirst {
                             let result = await GoogleTranslator.shared
                                 .translate(line.original)
@@ -990,6 +1005,25 @@ struct ContentView: View {
                     Picker("翻译引擎", selection: $translationEngineRaw) {
                         ForEach(TranslationEngine.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
+                    HStack {
+                        SecureField(deeplKeySaved ? "DeepL API key（已保存）" : "DeepL API key",
+                                    text: $deeplKeyInput)
+                            .autocapitalization(.none).autocorrectionDisabled()
+                        Button("保存") {
+                            DeepLKeychain.save(deeplKeyInput)
+                            deeplKeySaved = DeepLKeychain.load() != nil
+                            deeplKeyInput = ""
+                        }
+                        .disabled(deeplKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                        if deeplKeySaved {
+                            Button("清除", role: .destructive) {
+                                DeepLKeychain.delete()
+                                deeplKeySaved = false
+                            }
+                        }
+                    }
+                    Text("DeepL Free key 以 :fx 结尾自动走免费域名；无 key 时自动跳过走 Google。key 只存本机 Keychain。")
+                        .font(.footnote).foregroundStyle(.secondary)
                     Picker("字幕位置", selection: $positionRaw) {
                         ForEach(CaptionPosition.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
