@@ -29,6 +29,8 @@ struct ContentView: View {
     @AppStorage("hallucinationFilter") private var hallucinationFilter = true
     @AppStorage("prefetchOn") private var prefetchOn = true
     @AppStorage("prefetchAhead") private var prefetchAhead = 30.0
+    @AppStorage("windowSeconds") private var windowSeconds = 4.0
+    @AppStorage("contextOn") private var contextOn = true
     @State private var refOriginalURL = ReferenceSubtitles.artplayerOriginalURL
     @State private var refTranslatedURL = ReferenceSubtitles.artplayerTranslatedURL
     @State private var copiedLog = false
@@ -130,6 +132,8 @@ struct ContentView: View {
             .onChange(of: keepCount) { _, _ in applySettings() }
             .onChange(of: prefetchOn) { _, _ in applySettings() }
             .onChange(of: prefetchAhead) { _, _ in applySettings() }
+            .onChange(of: windowSeconds) { _, _ in applySettings() }
+            .onChange(of: contextOn) { _, _ in applySettings() }
             .translationTask(
                 source: Locale.Language(identifier: "ja"),
                 target: Locale.Language(identifier: "zh-Hans")
@@ -626,6 +630,12 @@ struct ContentView: View {
                         Text("30 秒").tag(30.0)
                         Text("60 秒").tag(60.0)
                     }
+                    Picker("识别窗口", selection: $windowSeconds) {
+                        Text("3 秒（延迟低，误听多）").tag(3.0)
+                        Text("4 秒（默认）").tag(4.0)
+                        Text("6 秒（更准，延迟高）").tag(6.0)
+                    }
+                    Toggle("上下文识别（上一句喂给下一窗口）", isOn: $contextOn)
                     Picker("显示模式", selection: $displayModeRaw) {
                         ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
@@ -701,6 +711,8 @@ struct ContentView: View {
         captions.hallucinationFilter = hallucinationFilter
         captions.prefetchEnabled = prefetchOn
         captions.prefetchAhead = prefetchAhead
+        captions.windowSeconds = windowSeconds
+        captions.contextEnabled = contextOn
         captions.resumePrefetchIfNeeded()
     }
 

@@ -37,6 +37,7 @@ struct TimedCaption: Identifiable, Equatable {
     var original: String
     var translated: String?
     var inferSeconds: Double = 0
+    var contextUsed: Bool = false
 }
 
 /// 调试日志一条
@@ -50,6 +51,8 @@ struct DebugEntry: Identifiable, Equatable {
     var displayLatencyMs: Int?
     /// 来源：预识别 / 实时 / 系统
     var source: String = "实时"
+    /// 本窗口识别是否带上一句上下文（promptTokens）
+    var contextUsed: Bool = false
 
     var text: String {
         let t = Int(videoTime)
@@ -57,7 +60,8 @@ struct DebugEntry: Identifiable, Equatable {
                            Int((videoTime - Double(t)) * 10))
         let latency = displayLatencyMs.map { " | 上屏延迟\($0)ms" } ?? ""
         let src = " | \(source)"
-        return "[\(stamp)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s\(latency)\(src)"
+        let ctx = source == "系统" ? "" : (contextUsed ? " | 带上下文" : " | 无上下文")
+        return "[\(stamp)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s\(latency)\(src)\(ctx)"
     }
 }
 
@@ -159,8 +163,16 @@ final class CaptionEngine: ObservableObject {
     private var shownTimelineId: UUID?
 
     private let sampleRate = 16000
-    private var windowSamples: Int { sampleRate * 4 }      // 4 秒窗口（v0.1.5 恢复，3 秒误听明显增多）
-    private var overlapSamples: Int { sampleRate * 2 }      // 2 秒重叠，每 2 秒步进推理
+    /// 识别窗口长度（秒），设置可选 3/4/6，默认 4（3 秒误听明显增多）
+    var windowSeconds: Double = 4
+    /// 步进 = 窗口一半（4 秒窗每 2 秒推理一次，相邻窗口重叠一半音频）
+    var stepSeconds: Double { windowSeconds / 2 }
+    private var windowSamples: Int { Int(Double(sampleRate) * windowSeconds) }
+    private var overlapSamples: Int { windowSamples - Int(Double(sampleRate) * stepSeconds) }
+    /// 上下文识别：上一句文本经 promptTokens 喂给下一窗口（默认开）
+    var contextEnabled = true
+    private var lastRealtimeText: String?
+    private var lastPrefetchText: String?
 
     func loadModel(_ model: WhisperModel, endpoint: DownloadEndpoint = .mirror, force: Bool = false) async {
         if case .downloading = modelState { return }
@@ -226,6 +238,8 @@ final class CaptionEngine: ObservableObject {
 
     func reset() {
         lock.lock(); buffer.removeAll(); lock.unlock()
+        lastRealtimeText = nil
+        lastPrefetchText = nil
         lines = []
         pending = []
         timeline = []
@@ -244,6 +258,7 @@ final class CaptionEngine: ObservableObject {
             systemLogKeys.removeAll()
         }
         prefetchFrom = from
+        lastPrefetchText = nil
         coveredUntil = from
         prefetchFailed = false
         prefetchFinished = false
@@ -295,18 +310,20 @@ final class CaptionEngine: ObservableObject {
                     let startIdx = Int(offset * Double(sampleRate))
                     let endIdx = min(startIdx + windowSamples, samples.count)
                     let chunk = Array(samples[startIdx..<endIdx])
-                    if let (text, infer) = await transcribeChunk(chunk) {
+                    if let (text, infer, ctx) = await transcribeChunk(
+                        chunk, context: contextEnabled ? lastPrefetchText : nil) {
+                        lastPrefetchText = text
                         let entry = TimedCaption(start: segStart + offset,
-                                                 end: segStart + offset + 4,
+                                                 end: segStart + offset + windowSeconds,
                                                  original: text, translated: nil,
-                                                 inferSeconds: infer)
+                                                 inferSeconds: infer, contextUsed: ctx)
                         let dup = timeline.suffix(3).contains {
                             abs($0.start - entry.start) <= 4
                                 && Self.isSimilar($0.original, text)
                         }
                         if !dup { timeline.append(entry) }
                     }
-                    offset += 2
+                    offset += stepSeconds
                 }
                 coveredUntil = segStart + segSeconds
                 if segSeconds < 9 { prefetchFinished = true }
@@ -489,7 +506,8 @@ final class CaptionEngine: ObservableObject {
                                     original: entry.original,
                                     translated: entry.translated,
                                     inferSeconds: entry.inferSeconds,
-                                    displayLatencyMs: 0, source: "预识别"))
+                                    displayLatencyMs: 0, source: "预识别",
+                                    contextUsed: entry.contextUsed))
             }
         } else if let translated = entry.translated, lines.first?.translated == nil {
             lines[0].translated = translated
@@ -646,18 +664,29 @@ final class CaptionEngine: ObservableObject {
         }
     }
 
-    /// 识别一段音频（实时与预识别共用），返回清洗后文本与推理耗时
-    private func transcribeChunk(_ chunk: [Float]) async -> (String, Double)? {
+    /// 识别一段音频（实时与预识别共用），返回清洗后文本、推理耗时、是否带上下文。
+    /// 上下文：上一句文本用 tokenizer 编码为 promptTokens 喂给解码器
+    /// （WhisperKit 内部以 startOfPrevious 标记前置，等价 conditionOnPreviousText），
+    /// 帮助专有名词与断句连贯；首句/seek 后无上下文。
+    private func transcribeChunk(_ chunk: [Float],
+                                 context: String?) async -> (String, Double, Bool)? {
         guard let whisper else { return nil }
         let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(chunk.count, 1)))
         guard rms > 0.005 else { return nil }
+        var promptTokens: [Int]?
+        if let context, !context.isEmpty, let tokenizer = whisper.tokenizer {
+            // 只取最近约 100 个 token，内部还会按上限截断
+            promptTokens = Array(tokenizer.encode(text: context).suffix(100))
+            if promptTokens?.isEmpty == true { promptTokens = nil }
+        }
         let options = DecodingOptions(
             task: .transcribe,
             language: language.code,
             temperatureFallbackCount: 0,
             detectLanguage: language == .auto,
             skipSpecialTokens: true,
-            withoutTimestamps: true
+            withoutTimestamps: true,
+            promptTokens: promptTokens
         )
         // 注意：不要收紧 noSpeech/logProb/compression 阈值——会触发
         // temperature fallback 多轮重试解码，字幕明显变慢（v0.1.3 教训）。
@@ -679,7 +708,7 @@ final class CaptionEngine: ObservableObject {
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return nil }
-        return (text, infer)
+        return (text, infer, promptTokens != nil)
     }
 
     private func processOnce() async {
@@ -693,8 +722,10 @@ final class CaptionEngine: ObservableObject {
         let chunkEndWall = Date().addingTimeInterval(-extraSeconds)
         lock.unlock()
 
-        let speechTime = max(videoTimeProvider() - Double(windowSamples) / Double(sampleRate), 0)
-        guard let (text0, infer) = await transcribeChunk(chunk) else { return }
+        let speechTime = max(videoTimeProvider() - windowSeconds, 0)
+        guard let (text0, infer, ctx) = await transcribeChunk(
+            chunk, context: contextEnabled ? lastRealtimeText : nil) else { return }
+        lastRealtimeText = text0
         var text = text0
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return }
@@ -706,7 +737,7 @@ final class CaptionEngine: ObservableObject {
             pending.append((line, Date().addingTimeInterval(max(displayDelay, 0)), chunkEndWall))
             addDebug(DebugEntry(id: line.id, videoTime: speechTime,
                                 original: text, translated: nil,
-                                inferSeconds: infer))
+                                inferSeconds: infer, contextUsed: ctx))
         }
         flushPending()
     }
