@@ -175,6 +175,18 @@ final class CaptionEngine: ObservableObject {
     /// HLS 分片管线（加密 HLS 无音频轨、Reader 读不了时走这条）；
     /// 换视频时重建，同一视频复用（分片/密钥缓存都在里面）
     private var hlsSource: HLSAudioSource?
+    /// HLS 分片管线已成功读到音频（启用后 tap 无 PCM 属预期，不再告警）
+    @Published private(set) var hlsPipelineActive = false
+    /// 当前是 HLS 且预识别开着：字幕走分片管线，tap 捕获不到属预期
+    var hlsPipelineExpected: Bool { hlsSource != nil && prefetchEnabled }
+    /// 上一句已接受（上屏/入时间线）的文本与起始时间，用于识别
+    /// 静音/音乐段上下文 prompt 引发的同句幻听循环
+    private var lastPrefetchAccepted: (text: String, start: Double)?
+    private var lastRealtimeAccepted: (text: String, start: Double)?
+    /// 实时连续重复次数：连续重复才清上下文（窗口重叠的正常去重不清）
+    private var realtimeDupStreak = 0
+    /// 字幕在 segment 结束后再停留的宽限秒数，超时自动淡出（预识别/实时统一）
+    static let captionGraceSeconds: Double = 2
     private var lastPrefetchURLString: String?
     /// 系统提示去重：同类只记一次（换视频时清空）
     private var systemLogKeys = Set<String>()
@@ -357,6 +369,9 @@ final class CaptionEngine: ObservableObject {
         bufferStartVideoTime = nil
         lastRealtimeText = nil
         lastPrefetchText = nil
+        lastPrefetchAccepted = nil
+        lastRealtimeAccepted = nil
+        realtimeDupStreak = 0
         lines = []
         pending = []
         timeline = []
@@ -385,9 +400,11 @@ final class CaptionEngine: ObservableObject {
             // 非 HLS 保持 AVAssetReader 原路径
             hlsSource = HLSAudioSource.isHLS(asset.url)
                 ? HLSAudioSource(url: asset.url, headers: headers) : nil
+            hlsPipelineActive = false
         }
         prefetchFrom = from
         lastPrefetchText = nil
+        lastPrefetchAccepted = nil
         coveredUntil = from
         prefetchFailed = false
         prefetchFinished = false
@@ -486,6 +503,7 @@ final class CaptionEngine: ObservableObject {
                     // HLS：分片下载+AES-128 解密+AAC 解码（seek 时
                     // coveredUntil 已跳到新位置，这里按新位置取分片）
                     samples = try await hlsSource.fetchSamples(from: segStart, to: segEnd)
+                    hlsPipelineActive = true
                     path = "HLS 分片管线（m3u8 解析+分片下载+AES-128 解密+AAC 解码）"
                 } else {
                     (samples, path) = try await Self.readAudio(
@@ -512,9 +530,17 @@ final class CaptionEngine: ObservableObject {
                         chunk, context: contextEnabled ? lastPrefetchText : nil) {
                         if loopId != prefetchLoopId || epoch != prefetchEpoch { break }
                         for seg in segments {
-                            lastPrefetchText = seg.text
                             let segStartTime = segStart + offset + seg.start
                             let segEndTime = segStart + offset + max(seg.end, seg.start)
+                            // 幻听循环：与上一句已接受文本相同/高度相似且时间
+                            // 接近（静音/音乐段 prompt 引发，如同句连刷 5 次）——
+                            // 只保留第一条，后续丢弃并清空上下文 prompt 防循环
+                            if let accepted = lastPrefetchAccepted,
+                               segStartTime - accepted.start <= 15,
+                               Self.isRepeatLoop(accepted.text, seg.text) {
+                                lastPrefetchText = nil
+                                continue
+                            }
                             // 句子合并：间隔短且前句未完结则并入上一条（时间线按真实时间戳排队）
                             if var last = timeline.last,
                                Self.shouldMerge(prevText: last.original, prevEnd: last.end,
@@ -523,6 +549,8 @@ final class CaptionEngine: ObservableObject {
                                 last.end = max(last.end, segEndTime)
                                 last.translated = nil
                                 timeline[timeline.count - 1] = last
+                                lastPrefetchText = last.original
+                                lastPrefetchAccepted = (last.original, last.start)
                                 continue
                             }
                             let entry = TimedCaption(start: segStartTime,
@@ -534,7 +562,14 @@ final class CaptionEngine: ObservableObject {
                                 abs($0.start - entry.start) <= 4
                                     && Self.isSimilar($0.original, seg.text)
                             }
-                            if !dup { timeline.append(entry) }
+                            if dup {
+                                // 窗口重叠的正常重复也清上下文，避免喂出循环
+                                lastPrefetchText = nil
+                                continue
+                            }
+                            timeline.append(entry)
+                            lastPrefetchText = seg.text
+                            lastPrefetchAccepted = (seg.text, segStartTime)
                         }
                     }
                     offset += stepSeconds
@@ -779,7 +814,16 @@ final class CaptionEngine: ObservableObject {
     private func showFromTimeline() -> Bool {
         guard prefetchEnabled, !timeline.isEmpty else { return false }
         let t = videoTimeProvider() + displayDelay
-        guard let entry = timeline.last(where: { $0.start <= t && t < $0.end + 1.5 }) else {
+        guard let entry = timeline.last(
+            where: { $0.start <= t && t < $0.end + Self.captionGraceSeconds }) else {
+            // 当前无句：已显示的那句过了结束时间+宽限就淡出消失，
+            // 不能一直挂着（旧实现这里直接 return，最后一句永不消失）；
+            // 下一句到来时由下面的命中逻辑直接替换
+            if shownTimelineId != nil,
+               let shown = lines.first, t >= shown.endTime + Self.captionGraceSeconds {
+                lines = []
+                shownTimelineId = nil
+            }
             return coveredUntil > t + 3
         }
         if shownTimelineId != entry.id {
@@ -825,8 +869,14 @@ final class CaptionEngine: ObservableObject {
         }
         let keep = max(keepCount, 1)
         if lines.count > keep { lines.removeFirst(lines.count - keep) }
-        // 无新句超过停留时长则淡出消失
-        lines.removeAll { now.timeIntervalSince($0.shownAt) > holdSeconds }
+        // 统一淡出规则（与预识别一致）：播放时间过了 segment 结束+宽限
+        // 就消失（至少显示 1 秒防一闪而过）；墙钟停留超时兜底（暂停时）
+        let vt = videoTimeProvider()
+        lines.removeAll {
+            now.timeIntervalSince($0.shownAt) > holdSeconds
+                || ($0.endTime > 0 && vt >= $0.endTime + Self.captionGraceSeconds
+                    && now.timeIntervalSince($0.shownAt) >= 1)
+        }
     }
 
     /// 翻译完成后回填日志
@@ -886,6 +936,14 @@ final class CaptionEngine: ObservableObject {
         guard Double(abs(x.count - y.count)) / Double(longer) < 0.25 else { return false }
         let dist = levenshtein(Array(x), Array(y))
         return 1 - Double(dist) / Double(longer) > 0.8
+    }
+
+    /// 幻听循环判定：与上一句相同/高度相似且长度接近。
+    /// 长度差大的是碎片补全（如「別の人の人生の」→整句），不算循环。
+    static func isRepeatLoop(_ a: String, _ b: String) -> Bool {
+        let ratio = Double(min(a.count, b.count)) / Double(max(a.count, b.count, 1))
+        guard ratio >= 0.75 else { return false }
+        return isSimilar(a, b)
     }
 
     private static func levenshtein(_ a: [Character], _ b: [Character]) -> Int {
@@ -1057,6 +1115,7 @@ final class CaptionEngine: ObservableObject {
     private func transcribeChunk(_ chunk: [Float],
                                  context: String?) async -> ([SegmentResult], Double, Bool)? {
         guard let whisper else { return nil }
+        // 窗口能量过低（静音）直接跳过识别，不给幻听留机会
         let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(chunk.count, 1)))
         guard rms > 0.005 else { return nil }
         // prompt 只传上一句尾部（约 40 字）：传整句容易让模型复读前文
@@ -1090,7 +1149,20 @@ final class CaptionEngine: ObservableObject {
                     && segment.noSpeechProb <= 0.85
             }
         }
+        var droppedForSilence = false
         var cleaned: [SegmentResult] = segments.compactMap { segment in
+            // segment 级能量：该句时间段内几乎无声的识别结果是幻听，丢弃
+            let sIdx = max(Int(Double(segment.start) * Double(sampleRate)), 0)
+            let eIdx = min(Int(Double(segment.end) * Double(sampleRate)), chunk.count)
+            if eIdx > sIdx {
+                let slice = chunk[sIdx..<eIdx]
+                let segRms = sqrt(slice.reduce(Float(0)) { $0 + $1 * $1 }
+                                  / Float(slice.count))
+                if segRms < 0.003 {
+                    droppedForSilence = true
+                    return nil
+                }
+            }
             var text = (hallucinationFilter
                         ? Self.stripHallucination(segment.text)
                         : Self.stripSpecialTokens(segment.text))
@@ -1106,6 +1178,8 @@ final class CaptionEngine: ObservableObject {
                                  end: Double(segment.end))
         }
         if cleaned.isEmpty {
+            // 因静音被丢弃的不走整段兜底，否则幻听又被捞回来
+            if droppedForSilence { return nil }
             // segment 全被过滤但整段文本可用时兜底一条（时间用整窗）
             var whole = Self.stripHallucination(results.map(\.text).joined())
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1137,17 +1211,36 @@ final class CaptionEngine: ObservableObject {
         guard let (segments, infer, ctx) = await transcribeChunk(
             chunk, context: contextEnabled ? lastRealtimeText : nil) else { return }
         for seg in segments {
-            lastRealtimeText = seg.text
             // 句子真实起止 = 窗口起始 + segment 相对时间
             let sentenceStart = max(windowStart + seg.start, 0)
             let sentenceEnd = max(windowStart + max(seg.end, seg.start), sentenceStart)
+            // 幻听循环：与上一句已接受文本相同/高度相似只保留第一条，
+            // 后续丢弃；连续重复清上下文 prompt 防循环（与预识别同一规则）
+            if let accepted = lastRealtimeAccepted,
+               sentenceStart - accepted.start <= 15,
+               Self.isRepeatLoop(accepted.text, seg.text) {
+                realtimeDupStreak += 1
+                if realtimeDupStreak >= 2 { lastRealtimeText = nil }
+                continue
+            }
             // 先上屏、后合并：能并入上一句就更新已显示/待显示的那条，不延迟
             if mergeIntoPrevious(text: seg.text, start: sentenceStart, end: sentenceEnd) {
+                realtimeDupStreak = 0
+                let merged = pending.last?.line.original ?? lines.last?.original ?? seg.text
+                lastRealtimeText = merged
+                lastRealtimeAccepted = (merged, sentenceStart)
                 continue
             }
             let recentTexts = (pending.suffix(2).map(\.line.original)
                                + [lines.last?.original].compactMap { $0 })
-            if recentTexts.contains(where: { Self.isSimilar($0, seg.text) }) { continue }
+            if recentTexts.contains(where: { Self.isSimilar($0, seg.text) }) {
+                realtimeDupStreak += 1
+                if realtimeDupStreak >= 2 { lastRealtimeText = nil }
+                continue
+            }
+            realtimeDupStreak = 0
+            lastRealtimeText = seg.text
+            lastRealtimeAccepted = (seg.text, sentenceStart)
             let line = CaptionLine(original: seg.text, translated: nil,
                                    videoTime: sentenceStart, endTime: sentenceEnd,
                                    inferSeconds: infer)

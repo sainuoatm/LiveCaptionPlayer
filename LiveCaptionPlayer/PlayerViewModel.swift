@@ -110,9 +110,13 @@ final class PlayerViewModel: ObservableObject {
                         self.tapInstalledTrackID = track.trackID
                     }
                 }
-                // 播放中 8 秒仍无 PCM：明确告警原因方向
+                // 播放中 8 秒仍无 PCM：明确告警原因方向。
+                // HLS 分片管线已启用（或当前就是 HLS 走分片管线）时
+                // tap 无 PCM 属预期，不报这条告警
                 if !warnedNoPCM, tick > 16, self.player.rate > 0,
-                   (self.captions?.receivedSamples ?? 0) == 0 {
+                   (self.captions?.receivedSamples ?? 0) == 0,
+                   self.captions?.hlsPipelineActive != true,
+                   self.captions?.hlsPipelineExpected != true {
                     warnedNoPCM = true
                     self.captions?.logCapture(
                         key: "no-pcm",
