@@ -261,6 +261,8 @@ final class CaptionEngine: ObservableObject {
     /// 上下文识别：上一句文本经 promptTokens 喂给下一窗口（默认开）
     var contextEnabled = true
     private var lastRealtimeText: String?
+    /// 识别原始结果日志计数（只记前若干次与异常情况，避免刷屏）
+    private var rawTranscribeLogCount = 0
     private var lastPrefetchText: String?
 
     /// 模型下载持久目录（Application Support，不会被系统像 Caches 那样清理）
@@ -284,6 +286,7 @@ final class CaptionEngine: ObservableObject {
                 if await loadQwen3(folder: local) { return }
                 // 加载失败落到下面重新下载
             } else {
+            if model == .kotoba { Self.sanitizeKotobaConfig(folder: local) }
             do {
                 whisper = try await WhisperKit(WhisperKitConfig(
                     model: model.rawValue,
@@ -322,6 +325,7 @@ final class CaptionEngine: ObservableObject {
                                   detail: "sherpa recognizer create failed")
             return
         }
+        if model == .kotoba { Self.sanitizeKotobaConfig(folder: folder) }
         do {
             whisper = try await WhisperKit(WhisperKitConfig(
                 model: model.rawValue,
@@ -1347,6 +1351,31 @@ final class CaptionEngine: ObservableObject {
                             inferSeconds: 0, source: "系统"))
     }
 
+    /// 识别原始结果日志：前 10 次全记，之后只记异常（空/被过滤），定位无字幕原因
+    private func logRawTranscribe(_ message: String, force: Bool = false) {
+        rawTranscribeLogCount += 1
+        guard force || rawTranscribeLogCount <= 10 else { return }
+        addDebug(DebugEntry(id: UUID(), videoTime: videoTimeProvider(),
+                            original: "[识别原始#\(rawTranscribeLogCount) \(message)]",
+                            translated: nil, inferSeconds: 0, source: "系统"))
+    }
+
+    /// kotoba 文件夹里的 config/generation_config 带 large-v3 的 alignment_heads，
+    /// 蒸馏的 2 层解码器没有这些层，WhisperKit 读到可能导致时间戳对齐异常/空结果：
+    /// 加载前剥掉该字段（只改本地副本）
+    private static func sanitizeKotobaConfig(folder: URL) {
+        for name in ["config.json", "generation_config.json"] {
+            let url = folder.appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: url),
+                  var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  obj["alignment_heads"] != nil else { continue }
+            obj.removeValue(forKey: "alignment_heads")
+            if let out = try? JSONSerialization.data(withJSONObject: obj) {
+                try? out.write(to: url)
+            }
+        }
+    }
+
     /// 文本相似判定：去标点空格后相等/互含，或编辑距离相似度 > 0.8
     static func isSimilar(_ a: String, _ b: String) -> Bool {
         func norm(_ t: String) -> String {
@@ -1572,7 +1601,9 @@ final class CaptionEngine: ObservableObject {
         guard rms > 0.005 else { return nil }
         // prompt 只传上一句尾部（约 40 字）：传整句容易让模型复读前文
         // （如「まるで夢の景色のまるで夢の景色のように」）
-        let promptText = context.map { String($0.suffix(40)) }
+        // kotoba 蒸馏模型（2 层解码器）对 prompt 上下文兼容性差，可能直接返回空：禁用
+        let isKotoba = loadedModel == .kotoba
+        let promptText = isKotoba ? nil : context.map { String($0.suffix(40)) }
         var promptTokens: [Int]?
         if let promptText, !promptText.isEmpty, let tokenizer = whisper.tokenizer {
             promptTokens = Array(tokenizer.encode(text: promptText).suffix(60))
@@ -1584,21 +1615,35 @@ final class CaptionEngine: ObservableObject {
             temperatureFallbackCount: 0,
             detectLanguage: loadedModel != .kotoba && language == .auto,
             skipSpecialTokens: true,
-            withoutTimestamps: false, // 需要 segment 时间戳；标记靠 skipSpecialTokens+正则剥离
+            // kotoba 蒸馏模型不支持时间戳 token（alignment heads 不兼容），
+            // 强制 withoutTimestamps，句子时间用窗口推算；其它模型需要 segment 时间戳
+            withoutTimestamps: isKotoba,
             promptTokens: promptTokens
         )
         // 注意：不要收紧 noSpeech/logProb/compression 阈值——会触发
         // temperature fallback 多轮重试解码，字幕明显变慢（v0.1.3 教训）。
         // 幻听过滤按 segment 字段后处理，不影响解码轮次。
         let start = Date()
-        guard let results = try? await whisper.transcribe(audioArray: chunk, decodeOptions: options)
-        else { return nil }
+        let results: [TranscriptionResult]
+        do {
+            results = try await whisper.transcribe(audioArray: chunk, decodeOptions: options)
+        } catch {
+            logRawTranscribe("transcribe 抛错：\(error)")
+            return nil
+        }
         let infer = Date().timeIntervalSince(start)
         var segments = results.flatMap(\.segments)
+        logRawTranscribe("segments=\(segments.count) 原始文本=「\(String(results.map(\.text).joined().prefix(60)))」"
+            + segments.prefix(2).map { " [noSpeech=\(String(format: "%.2f", $0.noSpeechProb)) avgLogprob=\(String(format: "%.2f", $0.avgLogprob)) \($0.start)-\($0.end)s]" }.joined()
+            + " rms=\(String(format: "%.4f", rms)) model=\(loadedModel?.shortName ?? "?")")
         if hallucinationFilter {
+            let before = segments.count
             segments = segments.filter { segment in
                 !(segment.noSpeechProb > 0.6 && segment.avgLogprob > -0.5)
                     && segment.noSpeechProb <= 0.85
+            }
+            if segments.count < before {
+                logRawTranscribe("幻听过滤丢弃 \(before - segments.count)/\(before) 段", force: segments.isEmpty)
             }
         }
         var droppedForSilence = false
@@ -1636,13 +1681,15 @@ final class CaptionEngine: ObservableObject {
         }
         if cleaned.isEmpty {
             // 因静音被丢弃的不走整段兜底，否则幻听又被捞回来
-            if droppedForSilence { return nil }
+            if droppedForSilence { logRawTranscribe("segment 能量过滤全丢弃", force: true); return nil }
             // segment 全被过滤但整段文本可用时兜底一条（时间用整窗）
             var whole = Self.stripHallucination(results.map(\.text).joined())
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if let context { whole = Self.stripContextEcho(whole, context: context) }
             whole = Self.stripInternalRepeat(whole)
-            guard !whole.isEmpty, !whole.contains("[BLANK_AUDIO]") else { return nil }
+            guard !whole.isEmpty, !whole.contains("[BLANK_AUDIO]") else {
+                logRawTranscribe("整段文本为空/BLANK_AUDIO，无字幕输出", force: true); return nil
+            }
             cleaned = [SegmentResult(text: whole, start: 0, end: windowSeconds)]
         }
         return (cleaned, infer, promptTokens != nil)
