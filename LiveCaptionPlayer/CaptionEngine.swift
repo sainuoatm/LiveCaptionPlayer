@@ -352,7 +352,7 @@ final class CaptionEngine: ObservableObject {
     private var lastPrefetchText: String?
 
     /// 模型下载持久目录（Application Support，不会被系统像 Caches 那样清理）
-    private static var downloadBase: URL? {
+    private nonisolated static var downloadBase: URL? {
         FileManager.default.urls(for: .applicationSupportDirectory,
                                  in: .userDomainMask).first?
             .appendingPathComponent("WhisperModels")
@@ -858,7 +858,7 @@ final class CaptionEngine: ObservableObject {
         return size
     }
 
-    private static func folderKey(_ model: WhisperModel) -> String {
+    private nonisolated static func folderKey(_ model: WhisperModel) -> String {
         "modelFolder.\(model.rawValue)"
     }
 
@@ -881,7 +881,7 @@ final class CaptionEngine: ObservableObject {
     }
 
     /// 目录缺哪些组件（空=完整）
-    private static func missingComponents(_ url: URL, for model: WhisperModel) -> [String] {
+    private nonisolated static func missingComponents(_ url: URL, for model: WhisperModel) -> [String] {
         let fm = FileManager.default
         return requiredComponents(for: model).filter {
             !fm.fileExists(atPath: url.appendingPathComponent($0).path)
@@ -903,7 +903,7 @@ final class CaptionEngine: ObservableObject {
     /// Caches/huggingface/hub/models--argmaxinc--whisperkit-coreml/snapshots/<hash>/<variant>，
     /// 旧检查只扫 huggingface/models 固定路径，扫不到误判未下载导致重复下载）。
     /// 返回找到的完整目录与检查详情（供调试日志）。
-    private static func localModelCheck(for model: WhisperModel) -> (found: URL?, detail: String) {
+    private nonisolated static func localModelCheck(for model: WhisperModel) -> (found: URL?, detail: String) {
         let fm = FileManager.default
         var notes: [String] = []
         func consider(_ url: URL, _ origin: String) -> URL? {
