@@ -156,6 +156,20 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .reazon: return "ReazonSpeech Zipformer（日语，快，约177MB）"
         }
     }
+    /// 模型管理紧凑行小字说明（大小由状态行合并显示）
+    var detail: String {
+        switch self {
+        case .tiny: return "最快"
+        case .base: return "均衡"
+        case .small: return "默认"
+        case .largeV3Turbo: return "更准更耗电"
+        case .kotoba: return "日语专用"
+        case .kotobaQuantized: return "日语专用 · 量化版"
+        case .qwen3: return "0.6B · 多语言"
+        case .senseVoice: return "中日韩英粤 · 快"
+        case .reazon: return "Zipformer · 日语 · 快"
+        }
+    }
     /// kotoba 系（原版/量化版）：固定日语、关 prompt、withoutTimestamps
     var isKotoba: Bool { self == .kotoba || self == .kotobaQuantized }
     /// sherpa-onnx 引擎模型（与 WhisperKit 二选一）

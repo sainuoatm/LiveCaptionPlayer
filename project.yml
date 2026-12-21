@@ -21,8 +21,8 @@ targets:
       path: LiveCaptionPlayer/Info.plist
       properties:
         CFBundleDisplayName: Subly
-        CFBundleShortVersionString: "0.1.20"
-        CFBundleVersion: "22"
+        CFBundleShortVersionString: "0.1.21"
+        CFBundleVersion: "23"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -38,8 +38,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.huahua.LiveCaptionPlayer
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "0.1.20"
-        CURRENT_PROJECT_VERSION: "22"
+        MARKETING_VERSION: "0.1.21"
+        CURRENT_PROJECT_VERSION: "23"
         CODE_SIGNING_ALLOWED: NO
     dependencies:
       - package: WhisperKit

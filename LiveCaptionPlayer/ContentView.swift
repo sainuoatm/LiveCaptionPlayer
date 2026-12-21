@@ -712,51 +712,73 @@ struct ContentView: View {
     }
 
 
-    /// 模型管理一行：状态（使用中/已下载大小/未下载）+ 下载/切换/删除
+    /// 模型管理紧凑行：名称一行截断 + 小字（说明·大小·状态），右侧小按钮，进度贴行内
     @ViewBuilder
     private func modelRow(_ model: WhisperModel) -> some View {
         let size = captions.modelSizes[model] ?? 0
         let downloaded = size > 0
         let inUse = captions.activeModel == model
-        let isDownloading: Bool = {
-            if case .downloading(let m, _, _, _) = captions.modelState { return m == model }
-            return false
-        }()
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.label).font(.subheadline)
-                    Text(inUse ? "使用中 · 已下载 \(mb(size)) MB"
-                         : downloaded ? "已下载 \(mb(size)) MB"
-                         : "未下载")
-                        .font(.footnote)
+        var downloading: (fraction: Double, done: Int64, total: Int64)? {
+            if case .downloading(let m, let f, let d, let t) = captions.modelState, m == model {
+                return (f, d, t)
+            }
+            return nil
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        if inUse {
+                            Circle().fill(.green).frame(width: 7, height: 7)
+                        }
+                        Text(model.shortName)
+                            .font(.subheadline.weight(inUse ? .semibold : .regular))
+                            .lineLimit(1).truncationMode(.tail)
+                    }
+                    Text(downloading != nil
+                         ? "\(model.detail) · 下载中"
+                         : inUse ? "\(model.detail) · \(mb(size)) MB · 使用中"
+                         : downloaded ? "\(model.detail) · \(mb(size)) MB · 已下载"
+                         : "\(model.detail) · 约\(Int(model.approxMB)) MB · 未下载")
+                        .font(.caption2)
                         .foregroundStyle(inUse ? .green : .secondary)
+                        .lineLimit(1)
                 }
-                Spacer()
-                if isDownloading {
-                    ProgressView()
-                } else if !downloaded {
-                    Button("下载") {
-                        let endpoint = DownloadEndpoint(rawValue: endpointRaw) ?? .mirror
-                        Task { await captions.downloadModel(model, endpoint: endpoint) }
-                    }.buttonStyle(.bordered)
-                } else if !inUse {
-                    Button("切换使用") {
-                        modelRaw = model.rawValue
-                        retryModel(force: true)
-                    }.buttonStyle(.borderedProminent)
-                }
-                if downloaded && !inUse && !isDownloading {
-                    Button(role: .destructive) {
-                        modelToDelete = model
-                    } label: { Image(systemName: "trash") }
+                Spacer(minLength: 4)
+                if downloading == nil {
+                    if !downloaded {
+                        Button("下载") {
+                            let endpoint = DownloadEndpoint(rawValue: endpointRaw) ?? .mirror
+                            Task { await captions.downloadModel(model, endpoint: endpoint) }
+                        }
+                        .buttonStyle(.bordered).controlSize(.small).font(.footnote)
+                    } else if !inUse {
+                        Button("切换") {
+                            modelRaw = model.rawValue
+                            retryModel(force: true)
+                        }
+                        .buttonStyle(.borderedProminent).controlSize(.small).font(.footnote)
+                    }
+                    if downloaded && !inUse {
+                        Button(role: .destructive) {
+                            modelToDelete = model
+                        } label: { Image(systemName: "trash").font(.footnote) }
+                        .buttonStyle(.borderless)
+                    }
                 }
             }
-            if inUse && downloaded {
-                Text("使用中，如需删除请先切换到其他模型")
-                    .font(.caption2).foregroundStyle(.secondary)
+            if let d = downloading {
+                HStack(spacing: 8) {
+                    ProgressView(value: d.fraction)
+                    Text(d.total > 0
+                         ? "\(Int(d.fraction * 100))% \(mb(d.done))/\(mb(d.total))MB"
+                         : "\(Int(d.fraction * 100))%")
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        .fixedSize()
+                }
             }
         }
+        .padding(.vertical, 2)
     }
 
     private func updateBanner(version: String, url: URL) -> some View {
@@ -839,10 +861,7 @@ struct ContentView: View {
                     ForEach(WhisperModel.allCases) { model in
                         modelRow(model)
                     }
-                    if case .downloading = captions.modelState {
-                        modelCard
-                    }
-                    Text("已下载模型保存在本机，启动直接加载不重复下载；删除可释放空间，使用中的模型需先切换到其他模型才能删除。")
+                    Text("模型保存在本机，启动直接加载；使用中的模型需先切换才能删除。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("调试") {
@@ -877,6 +896,7 @@ struct ContentView: View {
                     Button("检查更新") { updateChecker.check(manual: true) }
                 }
             }
+            .font(.subheadline)
             .onAppear { captions.refreshModelSizes() }
             .alert("删除模型？", isPresented: Binding(
                 get: { modelToDelete != nil },
