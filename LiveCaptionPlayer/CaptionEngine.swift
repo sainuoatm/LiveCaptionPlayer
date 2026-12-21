@@ -1,4 +1,5 @@
 import AVFoundation
+import Compression
 import Foundation
 import WhisperKit
 import SherpaOnnx
@@ -105,8 +106,15 @@ enum WhisperModel: String, CaseIterable, Identifiable {
     /// kotoba-whisper v2.2 日语专用（large-v3 蒸馏+ReazonSpeech 训练，
     /// 社区 CoreML 版 yslinear/kotoba-whisper-v2.2-coreml，约 1.5GB）
     case kotoba = "kotoba-tech_kotoba-whisper-v2.2"
+    /// kotoba 量化版（自转换 6-bit 调色板量化 CoreML，约 580MB，
+    /// 从公开模型仓库 Release 下载 zip 解压）
+    case kotobaQuantized = "kotoba-whisper-quantized"
     /// Qwen3-ASR 0.6B int8（sherpa-onnx 引擎，多语言，约 990MB）
     case qwen3 = "sherpa-onnx-qwen3-asr-0.6B-int8"
+    /// SenseVoice-Small int8（sherpa-onnx，中日韩英粤，约240MB，快）
+    case senseVoice = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+    /// ReazonSpeech Zipformer 日语（sherpa-onnx transducer，约177MB，快）
+    case reazon = "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01"
     var id: String { rawValue }
     var shortName: String {
         switch self {
@@ -115,7 +123,10 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .small: return "small"
         case .largeV3Turbo: return "large-v3-turbo"
         case .kotoba: return "kotoba-whisper"
+        case .kotobaQuantized: return "kotoba量化版"
         case .qwen3: return "Qwen3-ASR"
+        case .senseVoice: return "SenseVoice"
+        case .reazon: return "ReazonSpeech"
         }
     }
     /// 已知约总大小（MB），下载回调不给字节数时估算进度显示
@@ -126,7 +137,10 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .small: return 465
         case .largeV3Turbo: return 646
         case .kotoba: return 1533
+        case .kotobaQuantized: return 580
         case .qwen3: return 987
+        case .senseVoice: return 240
+        case .reazon: return 177
         }
     }
     var label: String {
@@ -136,9 +150,16 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .small: return "small（默认，约465MB）"
         case .largeV3Turbo: return "large-v3-turbo（更准更耗电，约650MB）"
         case .kotoba: return "kotoba-whisper 日语专用（约1.5GB）"
+        case .kotobaQuantized: return "kotoba-whisper 量化版 日语专用（约580MB）"
         case .qwen3: return "Qwen3-ASR 0.6B（多语言，约990MB）"
+        case .senseVoice: return "SenseVoice-Small（中日韩英粤，快，约240MB）"
+        case .reazon: return "ReazonSpeech Zipformer（日语，快，约177MB）"
         }
     }
+    /// kotoba 系（原版/量化版）：固定日语、关 prompt、withoutTimestamps
+    var isKotoba: Bool { self == .kotoba || self == .kotobaQuantized }
+    /// sherpa-onnx 引擎模型（与 WhisperKit 二选一）
+    var isSherpa: Bool { self == .qwen3 || self == .senseVoice || self == .reazon }
 }
 
 enum DownloadEndpoint: String, CaseIterable, Identifiable {
@@ -284,17 +305,17 @@ final class CaptionEngine: ObservableObject {
                      message: "[本地模型检查 \(model.shortName)：\(check.detail)]")
         if let local = check.found {
             modelState = .loading(local: true)
-            if model == .qwen3 {
-                if await loadQwen3(folder: local) { return }
+            if model.isSherpa {
+                if await loadSherpa(model, folder: local) { return }
                 // 加载失败落到下面重新下载
             } else {
-            if model == .kotoba { Self.sanitizeKotobaConfig(folder: local) }
+            if model.isKotoba { Self.sanitizeKotobaConfig(folder: local) }
             do {
                 whisper = try await WhisperKit(WhisperKitConfig(
                     model: model.rawValue,
                     modelEndpoint: endpoint.url,
                     modelFolder: local.path,
-                    tokenizerFolder: model == .kotoba ? local : nil,
+                    tokenizerFolder: model.isKotoba ? local : nil,
                     download: false
                 ))
                 sherpa = nil
@@ -321,19 +342,19 @@ final class CaptionEngine: ObservableObject {
             return
         }
         modelState = .loading(local: false)
-        if model == .qwen3 {
-            if await loadQwen3(folder: folder) { return }
-            modelState = .failed(message: "Qwen3-ASR 加载失败，请重试",
+        if model.isSherpa {
+            if await loadSherpa(model, folder: folder) { return }
+            modelState = .failed(message: "\(model.shortName) 加载失败，请重试",
                                   detail: "sherpa recognizer create failed")
             return
         }
-        if model == .kotoba { Self.sanitizeKotobaConfig(folder: folder) }
+        if model.isKotoba { Self.sanitizeKotobaConfig(folder: folder) }
         do {
             whisper = try await WhisperKit(WhisperKitConfig(
                 model: model.rawValue,
                 modelEndpoint: endpoint.url,
                 modelFolder: folder.path,
-                tokenizerFolder: model == .kotoba ? folder : nil,
+                tokenizerFolder: model.isKotoba ? folder : nil,
                 download: false
             ))
             sherpa = nil
@@ -351,27 +372,56 @@ final class CaptionEngine: ObservableObject {
     }
 
 
-    /// 创建 Qwen3-ASR sherpa-onnx 识别器（CPU，4 线程）。成功置就绪返回 true。
-    private func loadQwen3(folder: URL) async -> Bool {
+    /// 创建 sherpa-onnx 识别器（Qwen3/SenseVoice/ReazonSpeech，CPU 4 线程）。
+    /// SenseVoice 语言按当前设置锁定（日语模式锁 ja，自动则留空自检）。
+    private func loadSherpa(_ model: WhisperModel, folder: URL) async -> Bool {
+        let senseLang: String
+        switch language {
+        case .japanese: senseLang = "ja"
+        case .chinese: senseLang = "zh"
+        case .english: senseLang = "en"
+        case .auto: senseLang = ""
+        }
         let recognizer = await Task.detached(priority: .userInitiated) {
             () -> SherpaOnnxOfflineRecognizer? in
-            var config = sherpaOnnxOfflineRecognizerConfig(
-                featConfig: sherpaOnnxFeatureConfig(),
-                modelConfig: sherpaOnnxOfflineModelConfig(
+            let modelConfig: SherpaOnnxOfflineModelConfig
+            switch model {
+            case .senseVoice:
+                modelConfig = sherpaOnnxOfflineModelConfig(
+                    tokens: folder.appendingPathComponent("tokens.txt").path,
+                    numThreads: 4,
+                    senseVoice: sherpaOnnxOfflineSenseVoiceModelConfig(
+                        model: folder.appendingPathComponent("model.int8.onnx").path,
+                        language: senseLang,
+                        useInverseTextNormalization: true))
+            case .reazon:
+                modelConfig = sherpaOnnxOfflineModelConfig(
+                    tokens: folder.appendingPathComponent("tokens.txt").path,
+                    transducer: sherpaOnnxOfflineTransducerModelConfig(
+                        encoder: folder.appendingPathComponent("encoder-epoch-99-avg-1.int8.onnx").path,
+                        decoder: folder.appendingPathComponent("decoder-epoch-99-avg-1.onnx").path,
+                        joiner: folder.appendingPathComponent("joiner-epoch-99-avg-1.onnx").path),
+                    numThreads: 4)
+            default: // qwen3
+                modelConfig = sherpaOnnxOfflineModelConfig(
                     tokens: "",
                     numThreads: 4,
                     qwen3Asr: sherpaOnnxOfflineQwen3ASRModelConfig(
                         convFrontend: folder.appendingPathComponent("conv_frontend.onnx").path,
                         encoder: folder.appendingPathComponent("encoder.int8.onnx").path,
                         decoder: folder.appendingPathComponent("decoder.int8.onnx").path,
-                        tokenizer: folder.appendingPathComponent("tokenizer").path)))
+                        tokenizer: folder.appendingPathComponent("tokenizer").path))
+            }
+            var config = sherpaOnnxOfflineRecognizerConfig(
+                featConfig: sherpaOnnxFeatureConfig(),
+                modelConfig: modelConfig)
             return SherpaOnnxOfflineRecognizer(config: &config)
         }.value
         guard let recognizer else { return false }
         sherpa = recognizer
         whisper = nil
-        loadedModel = .qwen3
-        activeModel = .qwen3
+        loadedModel = model
+        activeModel = model
         modelState = .ready
         refreshModelSizes()
         startWorkerIfNeeded()
@@ -390,7 +440,7 @@ final class CaptionEngine: ObservableObject {
         let wasReady = isReady
         modelState = .downloading(model: model, fraction: 0, downloaded: 0, total: 0)
         // kotoba/Qwen3 在自定义仓库，WhisperKit.download 只下官方仓库，手动逐文件下载
-        if model == .kotoba || model == .qwen3 {
+        if model.isKotoba || model.isSherpa {
             let folder = await downloadManual(model, endpoint: endpoint)
             if folder != nil { refreshModelSizes() }
             modelState = folder != nil ? (wasReady ? .ready : .idle)
@@ -436,6 +486,7 @@ final class CaptionEngine: ObservableObject {
     /// 自定义仓库模型手动下载：文件清单逐个下到持久目录，
     /// 进度按总字节，已下完整的文件跳过（断点续下）。
     private func downloadManual(_ model: WhisperModel, endpoint: DownloadEndpoint) async -> URL? {
+        if model == .kotobaQuantized { return await downloadKotobaQuantized() }
         guard let base = Self.downloadBase else { return nil }
         let folder = base.appendingPathComponent(model.rawValue)
         // (仓库, 仓库内路径, 字节数, 落盘相对路径)
@@ -480,6 +531,22 @@ final class CaptionEngine: ObservableObject {
                 ("tokenizer/vocab.json", 2776833),
             ].map { (qRepo, $0.0, Int64($0.1), $0.0) }
         }
+        if model == .senseVoice {
+            let sRepo = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+            files = [
+                ("model.int8.onnx", 239233841),
+                ("tokens.txt", 315894),
+            ].map { (sRepo, $0.0, Int64($0.1), $0.0) }
+        }
+        if model == .reazon {
+            let rRepo = "DeL-TaiseiOzaki/sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01"
+            files = [
+                ("encoder-epoch-99-avg-1.int8.onnx", 154670139),
+                ("decoder-epoch-99-avg-1.onnx", 11767836),
+                ("joiner-epoch-99-avg-1.onnx", 10720115),
+                ("tokens.txt", 45754),
+            ].map { (rRepo, $0.0, Int64($0.1), $0.0) }
+        }
         let total = files.reduce(Int64(0)) { $0 + $1.2 }
         var done: Int64 = 0
         let fm = FileManager.default
@@ -521,6 +588,123 @@ final class CaptionEngine: ObservableObject {
         guard Self.missingComponents(folder, for: model).isEmpty else { return nil }
         UserDefaults.standard.set(folder.path, forKey: Self.folderKey(model))
         return folder
+    }
+
+
+    /// kotoba 量化版：从公开模型仓库 Release 下载 zip 并解压到模型目录。
+    /// （App 所在仓库为私有，Release 资产匿名下不了，故模型单独放公开仓库，
+    /// Apache-2.0 权重转换产物，仓库 README 有出处与许可说明）
+    private func downloadKotobaQuantized() async -> URL? {
+        guard let base = Self.downloadBase else { return nil }
+        let folder = base.appendingPathComponent(WhisperModel.kotobaQuantized.rawValue)
+        let url = URL(string: "https://github.com/sainuoatm/kotoba-whisper-quantized-coreml/releases/download/v1/kotoba-whisper-quantized.zip")!
+        let total = Int64(WhisperModel.kotobaQuantized.approxMB * 1_000_000)
+        do {
+            let zip = try await Self.downloadFile(url) { written in
+                Task { @MainActor in
+                    guard case .downloading = self.modelState else { return }
+                    self.modelState = .downloading(
+                        model: .kotobaQuantized,
+                        fraction: min(Double(written) / Double(total), 0.99),
+                        downloaded: written, total: total)
+                }
+            }
+            defer { try? FileManager.default.removeItem(at: zip) }
+            try Self.unzip(zip, to: folder, stripTopFolder: "kotoba-whisper-quantized")
+        } catch {
+            addSystemLog(key: "kotoba-quantized-dl-fail",
+                         message: "[kotoba 量化版下载/解压失败：\(error)]")
+            return nil
+        }
+        guard Self.missingComponents(folder, for: .kotobaQuantized).isEmpty else {
+            addSystemLog(key: "kotoba-quantized-incomplete",
+                         message: "[kotoba 量化版解压后组件不完整]")
+            return nil
+        }
+        UserDefaults.standard.set(folder.path, forKey: Self.folderKey(.kotobaQuantized))
+        return folder
+    }
+
+    /// 最小 zip 解压（stored/deflate，Compression 框架 inflate），
+    /// 不引入第三方依赖。拒绝路径穿越条目。
+    private nonisolated static func unzip(_ zipURL: URL, to dest: URL,
+                                          stripTopFolder: String) throws {
+        let data = try Data(contentsOf: zipURL, options: .mappedIfSafe)
+        func u16(_ off: Int) -> Int {
+            Int(data[off]) | Int(data[off + 1]) << 8
+        }
+        func u32(_ off: Int) -> Int {
+            Int(data[off]) | Int(data[off + 1]) << 8
+                | Int(data[off + 2]) << 16 | Int(data[off + 3]) << 24
+        }
+        // 找 End of Central Directory
+        var eocd = -1
+        var i = data.count - 22
+        while i >= 0 {
+            if u32(i) == 0x06054b50 { eocd = i; break }
+            i -= 1
+        }
+        guard eocd >= 0 else { throw NSError(domain: "unzip", code: 1) }
+        let count = u16(eocd + 10)
+        var cd = u32(eocd + 16)
+        let fm = FileManager.default
+        for _ in 0..<count {
+            guard cd + 46 <= data.count, u32(cd) == 0x02014b50 else {
+                throw NSError(domain: "unzip", code: 2)
+            }
+            let method = u16(cd + 10)
+            let compSize = u32(cd + 20)
+            let uncompSize = u32(cd + 24)
+            let nameLen = u16(cd + 28)
+            let extraLen = u16(cd + 30)
+            let commentLen = u16(cd + 32)
+            let localOff = u32(cd + 42)
+            let name = String(decoding: data[(cd + 46)..<(cd + 46 + nameLen)],
+                              as: UTF8.self)
+            cd += 46 + nameLen + extraLen + commentLen
+            if name.hasSuffix("/") { continue }
+            var rel = name
+            if rel.hasPrefix(stripTopFolder + "/") {
+                rel = String(rel.dropFirst(stripTopFolder.count + 1))
+            }
+            guard !rel.isEmpty, !rel.split(separator: "/").contains("..") else {
+                throw NSError(domain: "unzip", code: 3)
+            }
+            // 本地头定位数据区
+            guard localOff + 30 <= data.count, u32(localOff) == 0x04034b50 else {
+                throw NSError(domain: "unzip", code: 4)
+            }
+            let dataStart = localOff + 30 + u16(localOff + 26) + u16(localOff + 28)
+            guard dataStart + compSize <= data.count else {
+                throw NSError(domain: "unzip", code: 5)
+            }
+            let payload = data[dataStart..<(dataStart + compSize)]
+            let out: Data
+            if method == 0 {
+                out = Data(payload)
+            } else if method == 8 {
+                var dst = Data(count: uncompSize)
+                let written = dst.withUnsafeMutableBytes { dstBuf in
+                    payload.withUnsafeBytes { srcBuf in
+                        compression_decode_buffer(
+                            dstBuf.bindMemory(to: UInt8.self).baseAddress!,
+                            uncompSize,
+                            srcBuf.bindMemory(to: UInt8.self).baseAddress!,
+                            compSize, nil, COMPRESSION_ZLIB)
+                    }
+                }
+                guard written == uncompSize else {
+                    throw NSError(domain: "unzip", code: 6)
+                }
+                out = dst
+            } else {
+                throw NSError(domain: "unzip", code: 7)
+            }
+            let target = dest.appendingPathComponent(rel)
+            try fm.createDirectory(at: target.deletingLastPathComponent(),
+                                   withIntermediateDirectories: true)
+            try out.write(to: target)
+        }
     }
 
     /// 单文件下载（带已写字节回调），返回临时文件 URL
@@ -567,12 +751,21 @@ final class CaptionEngine: ObservableObject {
     }
 
     private static func requiredComponents(for model: WhisperModel) -> [String] {
-        model == .qwen3
-            ? ["conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx",
-               "tokenizer/vocab.json", "tokenizer/merges.txt",
-               "tokenizer/tokenizer_config.json"]
-            : ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc",
-               "TextDecoder.mlmodelc"]
+        switch model {
+        case .qwen3:
+            return ["conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx",
+                    "tokenizer/vocab.json", "tokenizer/merges.txt",
+                    "tokenizer/tokenizer_config.json"]
+        case .senseVoice:
+            return ["model.int8.onnx", "tokens.txt"]
+        case .reazon:
+            return ["encoder-epoch-99-avg-1.int8.onnx",
+                    "decoder-epoch-99-avg-1.onnx",
+                    "joiner-epoch-99-avg-1.onnx", "tokens.txt"]
+        default:
+            return ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc",
+                    "TextDecoder.mlmodelc"]
+        }
     }
 
     /// 目录缺哪些组件（空=完整）
@@ -860,7 +1053,8 @@ final class CaptionEngine: ObservableObject {
                     continue
                 }
                 let segSeconds = Double(samples.count) / Double(sampleRate)
-                // kotoba/Qwen3 推理慢（kotoba 未量化编码器每窗约 7-8s）：
+                // 未量化 kotoba/Qwen3 推理慢（kotoba 未量化编码器每窗约 7-8s；
+                // kotoba 量化版编码器已压缩，按快模型小窗口走）：
                 // Whisper 编码器固定 30s mel，4s 窗与 10s 整段单次成本相近，
                 // 故慢模型整段（10s）一次识别、不重叠步进，调用数降到 1/5，
                 // 才能跟上播放；快模型保持 4s 窗/2s 步进的细粒度时间戳
@@ -1632,7 +1826,7 @@ final class CaptionEngine: ObservableObject {
                                  context: String?) async -> ([SegmentResult], Double, Bool)? {
         // Qwen3-ASR（sherpa-onnx）：无 segment 时间戳，用窗口起止推算；
         // 无 prompt 上下文，靠现有去重/合并逻辑
-        if loadedModel == .qwen3 {
+        if loadedModel?.isSherpa ?? false {
             guard let sherpa else { return nil }
             let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 }
                            / Float(max(chunk.count, 1)))
@@ -1660,7 +1854,7 @@ final class CaptionEngine: ObservableObject {
         // prompt 只传上一句尾部（约 40 字）：传整句容易让模型复读前文
         // （如「まるで夢の景色のまるで夢の景色のように」）
         // kotoba 蒸馏模型（2 层解码器）对 prompt 上下文兼容性差，可能直接返回空：禁用
-        let isKotoba = loadedModel == .kotoba
+        let isKotoba = loadedModel?.isKotoba ?? false
         let promptText = isKotoba ? nil : context.map { String($0.suffix(40)) }
         var promptTokens: [Int]?
         if let promptText, !promptText.isEmpty, let tokenizer = whisper.tokenizer {
@@ -1669,9 +1863,9 @@ final class CaptionEngine: ObservableObject {
         }
         let options = DecodingOptions(
             task: .transcribe,
-            language: loadedModel == .kotoba ? "ja" : language.code,
+            language: isKotoba ? "ja" : language.code,
             temperatureFallbackCount: 0,
-            detectLanguage: loadedModel != .kotoba && language == .auto,
+            detectLanguage: !isKotoba && language == .auto,
             skipSpecialTokens: true,
             // kotoba 蒸馏模型不支持时间戳 token（alignment heads 不兼容），
             // 强制 withoutTimestamps，句子时间用窗口推算；其它模型需要 segment 时间戳
