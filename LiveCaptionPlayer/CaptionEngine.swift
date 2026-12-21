@@ -302,13 +302,18 @@ final class CaptionEngine: ObservableObject {
         let info = Bundle.main.infoDictionary
         let ver = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
-        return "App v\(ver)(\(build)) 模型=\(loadedModel?.displayName ?? "未加载")"
-            + " 窗口=\(String(format: "%.0f", effectiveWindowSeconds))s"
-            + " 步进=\(String(format: "%.1f", stepSeconds))s"
-            + " 预识别=\(prefetchEnabled ? "开/提前\(Int(prefetchAhead))s" : "关")"
-            + " 翻译=\(translationEngineName) 语言=\(language.rawValue)"
-            + " 幻听过滤=\(hallucinationFilter ? "开" : "关")"
-            + " 上下文=\(contextEnabled ? "开" : "关") 字幕=\(displayModeName)"
+        var parts: [String] = []
+        parts.append("App v\(ver)(\(build))")
+        parts.append("模型=\(loadedModel?.shortName ?? "未加载")")
+        parts.append("窗口=\(String(format: "%.1f", effectiveWindowSeconds))s")
+        parts.append("步进=\(String(format: "%.1f", stepSeconds))s")
+        parts.append(prefetchEnabled ? "预识别=开/提前\(Int(prefetchAhead))s" : "预识别=关")
+        parts.append("翻译=\(translationEngineName)")
+        parts.append("语言=\(language.rawValue)")
+        parts.append("幻听过滤=\(hallucinationFilter ? "开" : "关")")
+        parts.append("上下文=\(contextEnabled ? "开" : "关")")
+        parts.append("字幕=\(displayModeName)")
+        return parts.joined(separator: " ")
     }
     /// 配置/模型变化时补一行环境变更日志（签名相同不重复记）
     func logEnvironmentChange() {
@@ -1005,7 +1010,7 @@ final class CaptionEngine: ObservableObject {
         prefetchLoopRunning = true
         // 触发即记日志，绝不静默：后续启用/失败/等待原因都会再记
         addSystemLog(key: "prefetch-trigger-\(trigger)",
-                     message: "[预识别已触发#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(prefetchAhead))s 窗口=\(String(format: "%.0f", effectiveWindowSeconds))s 模型=\(loadedModel?.displayName ?? "未加载") 模型就绪=\(isReady) 字幕开=\(enabled) url=\(asset.url.lastPathComponent)]")
+                     message: "[预识别已触发#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(prefetchAhead))s 窗口=\(String(format: "%.0f", effectiveWindowSeconds))s 模型=\(loadedModel?.shortName ?? "未加载") 模型就绪=\(isReady) 字幕开=\(enabled) url=\(asset.url.lastPathComponent)]")
         // 独立非结构化任务存放在引擎里，不随 SwiftUI 视图生命周期取消；
         // 模型未就绪时循环内等待，不取消后重触发
         prefetchTask = Task.detached(priority: .utility) { [weak self] in
