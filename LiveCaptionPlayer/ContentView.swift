@@ -34,6 +34,17 @@ struct ContentView: View {
     @State private var showFullscreen = false
     @State private var scrubbing = false
     @State private var scrubValue = 0.0
+    @State private var controlsVisible = true
+    @State private var locked = false
+    @State private var hudText: String?
+    @State private var hudIcon: String?
+    @State private var hudTask: Task<Void, Never>?
+    @State private var seekAccumulated = 0.0
+    @State private var seekResetTask: Task<Void, Never>?
+    @State private var longPressing = false
+    @AppStorage("longPressRate") private var longPressRate = 2.0
+    @AppStorage("captionOffsetY") private var captionOffsetY = 0.0
+    @State private var captionDragStart: Double?
 
     private var displayMode: CaptionDisplayMode {
         CaptionDisplayMode(rawValue: displayModeRaw) ?? .bilingual
@@ -67,8 +78,10 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity)
                     .background(Color.black)
 
-                controlBar
-                    .padding(.horizontal, 12).padding(.vertical, 6)
+                if controlsVisible || !vm.isPlaying {
+                    controlBar
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                }
 
                 HStack(spacing: 8) {
                     TextField("粘贴视频直链（mp4 / m3u8）", text: $urlText)
@@ -159,7 +172,59 @@ struct ContentView: View {
     @ViewBuilder
     private func videoArea(fullscreen: Bool) -> some View {
         ZStack(alignment: position == .bottom ? .bottom : .top) {
-            PlayerLayerView(player: vm.player)
+            PlayerLayerView(player: vm.player) { layer in
+                vm.registerPlayerLayer(layer)
+            }
+            PlayerGestureOverlay(
+                onSingleTap: {
+                    if locked {
+                        showHUD(icon: "lock.fill", text: "已锁定")
+                    } else {
+                        controlsVisible.toggle()
+                        scheduleControlsHide()
+                    }
+                },
+                onDoubleTapSeek: { delta in
+                    seekAccumulated += delta
+                    vm.seek(by: delta)
+                    showHUD(icon: delta > 0 ? "goforward.10" : "gobackward.10",
+                            text: "\(seekAccumulated > 0 ? "+" : "")\(Int(seekAccumulated)) 秒")
+                    seekResetTask?.cancel()
+                    seekResetTask = Task {
+                        try? await Task.sleep(nanoseconds: 900_000_000)
+                        seekAccumulated = 0
+                    }
+                    pokeControls()
+                },
+                onLongPressBegan: {
+                    longPressing = true
+                    vm.setTemporaryRate(Float(longPressRate))
+                    showHUD(icon: "forward.fill",
+                            text: "\(String(format: "%.2g", longPressRate))x 倍速中")
+                },
+                onLongPressEnded: {
+                    longPressing = false
+                    vm.setTemporaryRate(nil)
+                    hudText = nil
+                },
+                onPanSeekPreview: { delta in
+                    let target = min(max(vm.currentTime + delta, 0),
+                                     vm.duration > 0 ? vm.duration : vm.currentTime + delta)
+                    showHUD(icon: delta >= 0 ? "goforward" : "gobackward",
+                            text: "\(format(target)) / \(format(vm.duration))（\(delta >= 0 ? "+" : "")\(Int(delta))s）",
+                            sticky: true)
+                },
+                onPanSeekEnded: { delta in
+                    vm.seek(by: delta)
+                    hudText = nil
+                    pokeControls()
+                },
+                onPanVertical: { isBrightness, value in
+                    showHUD(icon: isBrightness ? "sun.max.fill" : "speaker.wave.2.fill",
+                            text: "\(isBrightness ? "亮度" : "音量") \(Int(value * 100))%")
+                },
+                isLocked: locked
+            )
             if captionsOn, !captions.lines.isEmpty {
                 VStack(spacing: 2) {
                     ForEach(captions.lines) { line in
@@ -186,7 +251,85 @@ struct ContentView: View {
                            value: captions.lines.map(\.id))
                 .padding(position == .bottom ? .bottom : .top, fullscreen ? 56 : 10)
                 .padding(.horizontal, 8)
+                .offset(y: captionOffsetY)
+                .gesture(
+                    DragGesture(minimumDistance: 6)
+                        .onChanged { value in
+                            if captionDragStart == nil { captionDragStart = captionOffsetY }
+                            captionOffsetY = min(max((captionDragStart ?? 0) + value.translation.height, -220), 60)
+                        }
+                        .onEnded { _ in captionDragStart = nil }
+                )
             }
+            // HUD 提示（倍速/快进/亮度/音量/seek 预览）
+            if let hudText {
+                VStack(spacing: 4) {
+                    if let hudIcon { Image(systemName: hudIcon).font(.title2) }
+                    Text(hudText).font(.subheadline.bold().monospacedDigit())
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(Color.black.opacity(0.55))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .allowsHitTesting(false)
+            }
+            // 右上角快捷按钮：锁定/字幕/画中画/截图
+            VStack {
+                HStack(spacing: 14) {
+                    Spacer()
+                    if controlsVisible || locked {
+                        Button {
+                            locked.toggle()
+                            showHUD(icon: locked ? "lock.fill" : "lock.open.fill",
+                                    text: locked ? "已锁定" : "已解锁")
+                            pokeControls()
+                        } label: {
+                            Image(systemName: locked ? "lock.fill" : "lock.open.fill")
+                        }
+                    }
+                    if controlsVisible, !locked {
+                        captionQuickMenu
+                        Button { vm.togglePictureInPicture() } label: {
+                            Image(systemName: "pip.enter")
+                        }
+                        Button {
+                            vm.captureScreenshot { message in
+                                showHUD(icon: "camera.fill", text: message)
+                            }
+                        } label: {
+                            Image(systemName: "camera.fill")
+                        }
+                    }
+                }
+                .foregroundStyle(.white)
+                .shadow(radius: 3)
+                .padding(.horizontal, 14).padding(.top, fullscreen ? 44 : 10)
+                Spacer()
+            }
+        }
+    }
+
+    private func showHUD(icon: String, text: String, sticky: Bool = false) {
+        hudIcon = icon
+        hudText = text
+        hudTask?.cancel()
+        guard !sticky, !longPressing else { return }
+        hudTask = Task {
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            if !longPressing { hudText = nil }
+        }
+    }
+
+    private func pokeControls() {
+        controlsVisible = true
+        scheduleControlsHide()
+    }
+
+    private func scheduleControlsHide() {
+        Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if vm.isPlaying, !locked { controlsVisible = false }
         }
     }
 
@@ -205,9 +348,11 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 16).padding(.top, 8)
                 Spacer()
-                controlBar
-                    .padding(.horizontal, 16).padding(.bottom, 12)
-                    .foregroundStyle(.white)
+                if controlsVisible || !vm.isPlaying {
+                    controlBar
+                        .padding(.horizontal, 16).padding(.bottom, 12)
+                        .foregroundStyle(.white)
+                }
             }
         }
         .onAppear { requestOrientation(.landscapeRight) }
@@ -224,8 +369,14 @@ struct ContentView: View {
 
     private var controlBar: some View {
         HStack(spacing: 10) {
-            Button { vm.togglePlay() } label: {
+            Button { vm.seek(by: -10); pokeControls() } label: {
+                Image(systemName: "gobackward.10")
+            }
+            Button { vm.togglePlay(); pokeControls() } label: {
                 Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill").font(.title3)
+            }
+            Button { vm.seek(by: 10); pokeControls() } label: {
+                Image(systemName: "goforward.10")
             }
             Text(format(scrubbing ? scrubValue : vm.currentTime)).font(.caption.monospacedDigit())
             Slider(value: Binding(
@@ -233,7 +384,22 @@ struct ContentView: View {
                 set: { scrubValue = $0 }
             ), in: 0...max(vm.duration, 1)) { editing in
                 scrubbing = editing
-                if !editing { vm.seek(to: scrubValue) }
+                if editing {
+                    showHUD(icon: "arrow.left.and.right",
+                            text: "\(format(scrubValue)) / \(format(vm.duration))",
+                            sticky: true)
+                } else {
+                    vm.seek(to: scrubValue)
+                    hudText = nil
+                    pokeControls()
+                }
+            }
+            .onChange(of: scrubValue) { _, value in
+                if scrubbing {
+                    showHUD(icon: "arrow.left.and.right",
+                            text: "\(format(value)) / \(format(vm.duration))",
+                            sticky: true)
+                }
             }
             Text(format(vm.duration)).font(.caption.monospacedDigit())
             Menu("\(vm.rate, specifier: "%.2g")x") {
@@ -460,6 +626,11 @@ struct ContentView: View {
                     HStack { Text("背景透明度")
                         Slider(value: $captionOpacity, in: 0...1, step: 0.05)
                         Text("\(Int(captionOpacity * 100))%").monospacedDigit() }
+                    Picker("长按倍速", selection: $longPressRate) {
+                        Text("2x").tag(2.0)
+                        Text("3x").tag(3.0)
+                    }
+                    Button("字幕位置复位（也可拖动字幕调整）") { captionOffsetY = 0 }
                     HStack { Text("字幕延迟")
                         Slider(value: $captionDelay, in: -2...2, step: 0.25)
                         Text(String(format: "%+.2gs", captionDelay)).monospacedDigit() }

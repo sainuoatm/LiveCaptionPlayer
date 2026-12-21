@@ -1,4 +1,6 @@
 import AVFoundation
+import AVKit
+import Photos
 import SwiftUI
 
 @MainActor
@@ -13,6 +15,10 @@ final class PlayerViewModel: ObservableObject {
     private let tap = AudioTap()
     private var timeObserver: Any?
     weak var captions: CaptionEngine?
+    private var currentURLString: String?
+    private var lastSavedSecond = -1
+    private var pipController: AVPictureInPictureController?
+    weak var playerLayer: AVPlayerLayer?
 
     init() {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -26,6 +32,7 @@ final class PlayerViewModel: ObservableObject {
                 self.currentTime = time.seconds.isFinite ? time.seconds : 0
                 if let d = self.player.currentItem?.duration.seconds, d.isFinite { self.duration = d }
                 self.isPlaying = self.player.rate > 0
+                self.saveProgressIfNeeded()
             }
         }
     }
@@ -47,9 +54,20 @@ final class PlayerViewModel: ObservableObject {
             ])
         }
         let item = AVPlayerItem(asset: asset)
+        currentURLString = urlString.trimmingCharacters(in: .whitespaces)
+        lastSavedSecond = -1
         player.replaceCurrentItem(with: item)
         captions?.reset()
         Task { await tap.install(on: item) }
+        // 进度记忆：同 URL 续播（离结尾太近则从头）
+        if let saved = Self.savedProgress(for: currentURLString ?? ""), saved > 5 {
+            Task {
+                if let duration = try? await asset.load(.duration),
+                   duration.seconds.isFinite, saved < duration.seconds - 10 {
+                    self.seek(to: saved)
+                }
+            }
+        }
         player.play()
         player.rate = rate
     }
@@ -59,19 +77,111 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        let target = min(max(seconds, 0), duration > 0 ? duration : seconds)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero)
         captions?.reset()
+    }
+
+    func seek(by delta: Double) {
+        seek(to: currentTime + delta)
     }
 
     func setRate(_ r: Float) {
         rate = r
         if player.rate > 0 { player.rate = r }
     }
+
+    /// 长按临时倍速（不改变菜单选定的 rate）
+    func setTemporaryRate(_ r: Float?) {
+        if player.rate > 0 { player.rate = r ?? rate }
+    }
+
+    // MARK: - 进度记忆
+
+    private func saveProgressIfNeeded() {
+        guard let url = currentURLString, duration > 0 else { return }
+        let second = Int(currentTime)
+        guard second != lastSavedSecond, second % 5 == 0 else { return }
+        lastSavedSecond = second
+        var dict = UserDefaults.standard.dictionary(forKey: "playbackProgress") as? [String: Double] ?? [:]
+        if currentTime > duration - 10 {
+            dict.removeValue(forKey: url)
+        } else {
+            dict[url] = currentTime
+        }
+        if dict.count > 100 { dict = Dictionary(uniqueKeysWithValues: Array(dict.prefix(100))) }
+        UserDefaults.standard.set(dict, forKey: "playbackProgress")
+    }
+
+    private static func savedProgress(for url: String) -> Double? {
+        (UserDefaults.standard.dictionary(forKey: "playbackProgress") as? [String: Double])?[url]
+    }
+
+    // MARK: - 画中画
+
+    func registerPlayerLayer(_ layer: AVPlayerLayer) {
+        playerLayer = layer
+        if pipController == nil, AVPictureInPictureController.isPictureInPictureSupported() {
+            pipController = AVPictureInPictureController(playerLayer: layer)
+            pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+        }
+    }
+
+    func togglePictureInPicture() {
+        guard let pipController else {
+            errorMessage = "当前设备不支持画中画"
+            return
+        }
+        if pipController.isPictureInPictureActive {
+            pipController.stopPictureInPicture()
+        } else {
+            pipController.startPictureInPicture()
+        }
+    }
+
+    // MARK: - 截图保存到相册
+
+    func captureScreenshot(completion: @escaping (String) -> Void) {
+        guard let asset = player.currentItem?.asset else {
+            completion("还没有可截图的视频")
+            return
+        }
+        let time = player.currentTime()
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+        generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, image, _, _, _ in
+            guard let image else {
+                Task { @MainActor in completion("截图失败（该流可能不支持截帧）") }
+                return
+            }
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                guard status == .authorized || status == .limited else {
+                    Task { @MainActor in completion("没有相册权限，请在系统设置里允许添加照片") }
+                    return
+                }
+                PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAsset(from: UIImage(cgImage: image))
+                } completionHandler: { success, _ in
+                    Task { @MainActor in
+                        completion(success ? "截图已保存到相册" : "保存到相册失败")
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
-    func makeUIView(context: Context) -> PlayerUIView { PlayerUIView(player: player) }
+    var onLayer: ((AVPlayerLayer) -> Void)?
+    func makeUIView(context: Context) -> PlayerUIView {
+        let view = PlayerUIView(player: player)
+        if let layer = view.layer as? AVPlayerLayer { onLayer?(layer) }
+        return view
+    }
     func updateUIView(_ uiView: PlayerUIView, context: Context) {}
 }
 
