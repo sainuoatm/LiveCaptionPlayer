@@ -188,18 +188,24 @@ struct ContentView: View {
                     }
                     for line in pending {
                         resolved[line.id] = line.original
-                        if googleFirst,
-                           let text = await GoogleTranslator.shared
-                               .translate(line.original) {
-                            captions.applyTranslation(
-                                id: line.id, translated: text, source: "Google")
-                            continue
+                        var fallbackReason: String?
+                        if googleFirst {
+                            let result = await GoogleTranslator.shared
+                                .translate(line.original)
+                            if let text = result.text {
+                                captions.applyTranslation(
+                                    id: line.id, translated: text, source: "Google")
+                                continue
+                            }
+                            fallbackReason = result.failure
                         }
-                        // Google 失败/超时/限流（或仅苹果模式）：苹果兜底一次
+                        // Google 失败/超时/限流冷却（或仅苹果模式）：苹果兜底一次，
+                        // 日志译文来源注明兜底原因
                         if let response = try? await session.translate(line.original) {
+                            let src = fallbackReason.map { "苹果（\($0)兜底）" } ?? "苹果"
                             captions.applyTranslation(id: line.id,
                                                       translated: response.targetText,
-                                                      source: "苹果")
+                                                      source: src)
                         }
                     }
                     if resolved.count > 1000 { resolved.removeAll() }
@@ -805,7 +811,7 @@ struct ContentView: View {
                     Picker("下载源", selection: $endpointRaw) {
                         ForEach(DownloadEndpoint.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
-                    ForEach(WhisperModel.allCases.filter { $0 != .kotobaQuantized }) { model in // kotoba 量化版转换中，暂隐藏入口
+                    ForEach(WhisperModel.allCases) { model in
                         modelRow(model)
                     }
                     if case .downloading = captions.modelState {

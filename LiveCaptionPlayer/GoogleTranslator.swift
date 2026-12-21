@@ -16,12 +16,19 @@ actor GoogleTranslator {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private let maxConcurrent = 3
 
-    func translate(_ text: String) async -> String? {
+    /// 返回译文与失败原因（冷却/请求失败），调用方日志注明兜底原因
+    func translate(_ text: String) async -> (text: String?, failure: String?) {
         let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return nil }
-        if let hit = cache[key] { return hit }
-        if let cooldownUntil, Date() < cooldownUntil { return nil }
-        if let task = inFlight[key] { return await task.value }
+        guard !key.isEmpty else { return (nil, "空文本") }
+        if let hit = cache[key] { return (hit, nil) }
+        if let cooldownUntil, Date() < cooldownUntil {
+            let remain = Int(cooldownUntil.timeIntervalSinceNow)
+            return (nil, "Google冷却中（连续失败限流，剩余\(remain)s）")
+        }
+        if let task = inFlight[key] {
+            let v = await task.value
+            return (v, v == nil ? "Google请求失败/超时" : nil)
+        }
 
         let task = Task<String?, Never> { [weak self] in
             guard let self else { return nil }
@@ -42,7 +49,7 @@ actor GoogleTranslator {
                 consecutiveFailures = 0
             }
         }
-        return result
+        return (result, result == nil ? "Google请求失败/超时" : nil)
     }
 
     private func acquire() async {

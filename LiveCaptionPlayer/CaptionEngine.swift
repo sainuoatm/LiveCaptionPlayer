@@ -106,7 +106,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
     /// kotoba-whisper v2.2 日语专用（large-v3 蒸馏+ReazonSpeech 训练，
     /// 社区 CoreML 版 yslinear/kotoba-whisper-v2.2-coreml，约 1.5GB）
     case kotoba = "kotoba-tech_kotoba-whisper-v2.2"
-    /// kotoba 量化版（自转换 6-bit 调色板量化 CoreML，约 580MB，
+    /// kotoba 量化版（自转换 6-bit 调色板量化 CoreML，约 513MB，
     /// 从公开模型仓库 Release 下载 zip 解压）
     case kotobaQuantized = "kotoba-whisper-quantized"
     /// Qwen3-ASR 0.6B int8（sherpa-onnx 引擎，多语言，约 990MB）
@@ -137,7 +137,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .small: return 465
         case .largeV3Turbo: return 646
         case .kotoba: return 1533
-        case .kotobaQuantized: return 580
+        case .kotobaQuantized: return 513
         case .qwen3: return 987
         case .senseVoice: return 240
         case .reazon: return 177
@@ -150,7 +150,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .small: return "small（默认，约465MB）"
         case .largeV3Turbo: return "large-v3-turbo（更准更耗电，约650MB）"
         case .kotoba: return "kotoba-whisper 日语专用（约1.5GB）"
-        case .kotobaQuantized: return "kotoba-whisper 量化版 日语专用（约580MB）"
+        case .kotobaQuantized: return "kotoba-whisper 量化版 日语专用（约513MB）"
         case .qwen3: return "Qwen3-ASR 0.6B（多语言，约990MB）"
         case .senseVoice: return "SenseVoice-Small（中日韩英粤，快，约240MB）"
         case .reazon: return "ReazonSpeech Zipformer（日语，快，约177MB）"
@@ -249,6 +249,8 @@ final class CaptionEngine: ObservableObject {
     private var realtimeDupStreak = 0
     /// 字幕在 segment 结束后再停留的宽限秒数，超时自动淡出（预识别/实时统一）
     static let captionGraceSeconds: Double = 2
+    /// 合并条目显示时长上限：碎片合并后 end 可能被拉到 13s，显示最长 8s 淡出
+    static let maxDisplaySeconds: Double = 8
     private var lastPrefetchURLString: String?
     /// 系统提示去重：同类只记一次（换视频时清空）
     private var systemLogKeys = Set<String>()
@@ -1570,7 +1572,9 @@ final class CaptionEngine: ObservableObject {
         guard prefetchEnabled, !timeline.isEmpty else { return false }
         let t = videoTimeProvider() + displayDelay
         guard let entry = timeline.last(
-            where: { $0.start <= t && t < $0.end + Self.captionGraceSeconds }) else {
+            where: { $0.start <= t
+                && t < min($0.end, $0.start + Self.maxDisplaySeconds)
+                    + Self.captionGraceSeconds }) else {
             // 当前无句：已显示的那句过了结束时间+宽限就淡出消失，
             // 不能一直挂着（旧实现这里直接 return，最后一句永不消失）；
             // 下一句到来时由下面的命中逻辑直接替换
@@ -1585,7 +1589,8 @@ final class CaptionEngine: ObservableObject {
             shownTimelineId = entry.id
             lines = [CaptionLine(original: entry.original, translated: entry.translated,
                                  translatedSource: entry.translatedSource,
-                                 videoTime: entry.start, endTime: entry.end,
+                                 videoTime: entry.start,
+                                 endTime: min(entry.end, entry.start + Self.maxDisplaySeconds),
                                  inferSeconds: entry.inferSeconds)]
             if loggedTimelineIds.insert(entry.id).inserted {
                 addDebug(DebugEntry(id: entry.id, videoTime: entry.start,
@@ -1649,7 +1654,9 @@ final class CaptionEngine: ObservableObject {
         // 就消失（至少显示 1 秒防一闪而过）；墙钟停留超时兜底（暂停时）
         let vt = videoTimeProvider()
         lines.removeAll {
-            now.timeIntervalSince($0.shownAt) > holdSeconds
+            vt >= $0.videoTime + Self.maxDisplaySeconds + Self.captionGraceSeconds
+                && now.timeIntervalSince($0.shownAt) >= 1
+                || now.timeIntervalSince($0.shownAt) > holdSeconds
                 || ($0.endTime > 0 && vt >= $0.endTime + Self.captionGraceSeconds
                     && now.timeIntervalSince($0.shownAt) >= 1)
         }
