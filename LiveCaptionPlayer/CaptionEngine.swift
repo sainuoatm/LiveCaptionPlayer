@@ -673,6 +673,22 @@ final class CaptionEngine: ObservableObject {
                                 lastPrefetchText = nil
                                 continue
                             }
+                            let entry = TimedCaption(start: segStartTime,
+                                                     end: segEndTime,
+                                                     original: seg.text, translated: nil,
+                                                     inferSeconds: infer, contextUsed: ctx,
+                                                     windowStart: segStart + offset)
+                            // 时间段去重（优先于句子合并）：滚动窗口重叠会让
+                            // 同一句以不同识别版本多次出现（如 01:30 两条、
+                            // 00:42 两条，文本差异大到相似判定抓不住）。新结果
+                            // 与已有条目时间重叠超过较短一条的一半即视为同一句
+                            // 变体，只保留一条（更长/更完整的），显示与日志
+                            // 都不连刷
+                            if let kept = resolveTimelineVariant(entry) {
+                                lastPrefetchText = kept.original
+                                lastPrefetchAccepted = (kept.original, kept.start)
+                                continue
+                            }
                             // 句子合并：间隔短且前句未完结则并入上一条（时间线按真实时间戳排队）
                             if var last = timeline.last,
                                Self.shouldMerge(prevText: last.original, prevEnd: last.end,
@@ -685,11 +701,6 @@ final class CaptionEngine: ObservableObject {
                                 lastPrefetchAccepted = (last.original, last.start)
                                 continue
                             }
-                            let entry = TimedCaption(start: segStartTime,
-                                                     end: segEndTime,
-                                                     original: seg.text, translated: nil,
-                                                     inferSeconds: infer, contextUsed: ctx,
-                                                     windowStart: segStart + offset)
                             let dup = timeline.suffix(3).contains {
                                 abs($0.start - entry.start) <= 4
                                     && Self.isSimilar($0.original, seg.text)
@@ -700,6 +711,7 @@ final class CaptionEngine: ObservableObject {
                                 continue
                             }
                             timeline.append(entry)
+                            timeline.sort { $0.start < $1.start }
                             lastPrefetchText = seg.text
                             lastPrefetchAccepted = (seg.text, segStartTime)
                         }
@@ -942,6 +954,74 @@ final class CaptionEngine: ObservableObject {
                                         to: seconds.isFinite && seconds > 0 ? seconds : to - from)
     }
 
+    /// 两段时间重叠占较短一段的比例（0~1）
+    static func timeOverlapRatio(_ aStart: Double, _ aEnd: Double,
+                                 _ bStart: Double, _ bEnd: Double) -> Double {
+        let overlap = min(aEnd, bEnd) - max(aStart, bStart)
+        guard overlap > 0 else { return 0 }
+        let shorter = min(max(aEnd - aStart, 0.1), max(bEnd - bStart, 0.1))
+        return overlap / shorter
+    }
+
+    /// 去标点空格后的文本长度，用于比较哪条变体更完整
+    static func normalizedLength(_ text: String) -> Int {
+        text.unicodeScalars.filter {
+            !CharacterSet.punctuationCharacters.contains($0)
+                && !CharacterSet.whitespacesAndNewlines.contains($0)
+                && !CharacterSet.symbols.contains($0)
+        }.count
+    }
+
+    /// 时间段变体去重：新条目与已有条目时间重叠超过较短一条的一半，
+    /// 视为同一句的不同识别版本，只保留一条——优先更长/更完整的
+    /// （后到且更长的替换先到的，复用原条目 id，日志不重复记、
+    /// 上屏不换 id）；正在显示的那条不替换，避免闪烁切换变体。
+    /// 返回保留下来的条目；无重叠返回 nil（走正常合并/入队）。
+    private func resolveTimelineVariant(_ entry: TimedCaption) -> TimedCaption? {
+        let overlapping = timeline.indices.filter {
+            Self.timeOverlapRatio(timeline[$0].start, timeline[$0].end,
+                                  entry.start, entry.end) > 0.5
+        }
+        guard !overlapping.isEmpty else { return nil }
+        // 正在显示的变体优先保留：新结果丢弃，其余重叠变体一并清掉，
+        // 同一时间只显示一条、不闪烁切换
+        if let shownIdx = overlapping.first(where: { timeline[$0].id == shownTimelineId }) {
+            let kept = timeline[shownIdx]
+            for idx in overlapping.reversed() where idx != shownIdx {
+                timeline.remove(at: idx)
+            }
+            return kept
+        }
+        let longestExisting = overlapping.max {
+            Self.normalizedLength(timeline[$0].original)
+                < Self.normalizedLength(timeline[$1].original)
+        }!
+        if Self.normalizedLength(entry.original)
+            > Self.normalizedLength(timeline[longestExisting].original) {
+            // 后到且更完整：替换先到的（保留 id，时间取并集），删其余变体
+            var replaced = timeline[overlapping[0]]
+            replaced.start = min(replaced.start, entry.start)
+            replaced.end = max(replaced.end, entry.end)
+            replaced.original = entry.original
+            replaced.translated = nil
+            replaced.inferSeconds = entry.inferSeconds
+            replaced.contextUsed = entry.contextUsed
+            replaced.windowStart = entry.windowStart
+            for idx in overlapping.reversed() {
+                timeline.remove(at: idx)
+            }
+            timeline.append(replaced)
+            timeline.sort { $0.start < $1.start }
+            return replaced
+        }
+        // 已有条目更完整：丢弃新变体，清掉其余较短变体
+        let kept = timeline[longestExisting]
+        for idx in overlapping.reversed() where idx != longestExisting {
+            timeline.remove(at: idx)
+        }
+        return kept
+    }
+
     /// 时间线命中则直接上屏，返回 true 表示当前由预识别覆盖
     private func showFromTimeline() -> Bool {
         guard prefetchEnabled, !timeline.isEmpty else { return false }
@@ -1027,9 +1107,16 @@ final class CaptionEngine: ObservableObject {
     /// 按视频时间排序插入，界面与导出顺序一致
     private func addDebug(_ entry: DebugEntry) {
         let dup = debugLog.contains {
-            $0.source != "系统" && entry.source != "系统"
-                && abs($0.videoTime - entry.videoTime) <= 4
-                && Self.isSimilar($0.original, entry.original)
+            guard $0.source != "系统", entry.source != "系统" else { return false }
+            if abs($0.videoTime - entry.videoTime) <= 4,
+               Self.isSimilar($0.original, entry.original) { return true }
+            // 时间段重叠超过一半即同一句变体（文本差异大时相似判定抓不住），
+            // 日志只留先到的一条，不连刷变体
+            if let end = $0.sentenceEnd, let newEnd = entry.sentenceEnd {
+                return Self.timeOverlapRatio($0.videoTime, end,
+                                             entry.videoTime, newEnd) > 0.5
+            }
+            return false
         }
         guard !dup else { return }
         let idx = debugLog.firstIndex { $0.videoTime > entry.videoTime } ?? debugLog.endIndex
