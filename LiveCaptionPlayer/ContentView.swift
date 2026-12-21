@@ -565,10 +565,10 @@ struct ContentView: View {
                          : "下载模型 \(Int(fraction * 100))%…")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-            case .loading(let local):
+            case .loading(let m, _):
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text(local ? "正在加载本地模型…" : "正在加载模型…")
+                    Text("正在加载 \(m.shortName)…")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             case .failed(let message, let detail):
@@ -885,60 +885,54 @@ struct ContentView: View {
         localFiles = all.sorted { $0.name < $1.name }
     }
 
+    private var sandboxRoots: [(name: String, url: URL)] {
+        let fm = FileManager.default
+        var roots: [(String, URL)] = []
+        if let u = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            roots.append(("Documents", u))
+        }
+        if let u = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            roots.append(("Library/Application Support", u))
+        }
+        if let u = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            roots.append(("Library/Caches", u))
+        }
+        roots.append(("tmp", fm.temporaryDirectory))
+        return roots
+    }
+
     private var filesTab: some View {
         NavigationStack {
             List {
-                Section {
-                    if localFiles.isEmpty {
-                        Text("暂无文件，点右上角导入本地视频")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(localFiles) { file in
-                        Button {
-                            if file.isVideo {
-                                selectedTab = 0
-                                play(file.url.absoluteString)
-                            } else {
-                                shareItem = ShareItem(url: file.url)
-                            }
+                Section("沙盒目录") {
+                    ForEach(sandboxRoots, id: \.name) { root in
+                        NavigationLink {
+                            DirectoryView(title: root.name, directory: root.url,
+                                          onPlay: { url in
+                                              selectedTab = 0
+                                              play(url.absoluteString)
+                                          },
+                                          onShare: { shareItem = ShareItem(url: $0) })
                         } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: file.isVideo
-                                      ? "film" : "app.badge")
+                            HStack {
+                                Image(systemName: "folder.fill")
                                     .foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(file.name).lineLimit(1)
-                                        .foregroundStyle(.primary)
-                                    FileMetaText(file: file)
-                                }
+                                Text(root.name)
                                 Spacer()
-                                if !file.isVideo {
-                                    Image(systemName: "square.and.arrow.up")
-                                        .foregroundStyle(.secondary)
-                                }
+                                DirSizeText(url: root.url)
                             }
                         }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                try? FileManager.default.removeItem(at: file.url)
-                                refreshLocalFiles()
-                            } label: { Label("删除", systemImage: "trash") }
-                        }
+                    }
+                }
+                Section {
+                    Button { showFileImporter = true } label: {
+                        Label("导入本地视频", systemImage: "square.and.arrow.down")
                     }
                 } footer: {
-                    let total = localFiles.reduce(Int64(0)) { $0 + $1.size }
-                    Text("共 \(localFiles.count) 个文件，占用 \(byteText(total))。视频点击播放走字幕管线；IPA 点击再次共享给 LC/SideStore 安装。")
+                    Text("导入的视频存 Documents/Videos；下载的 IPA 在 Documents/Updates。视频点击播放，任意文件可共享/删除，模型目录删除需二次确认。")
                 }
             }
             .navigationTitle("文件")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showFileImporter = true } label: {
-                        Image(systemName: "plus")
-                    }
-                }
-            }
-            .onAppear { refreshLocalFiles() }
             .fileImporter(isPresented: $showFileImporter,
                           allowedContentTypes: [.movie, .video, .mpeg4Movie,
                                                 .quickTimeMovie, .item],
@@ -1176,5 +1170,142 @@ private struct FileMetaText: View {
         let t = s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
                           : String(format: "%d:%02d", s / 60, s % 60)
         return "\(size) · \(t)"
+    }
+}
+
+
+/// 沙盒目录浏览：目录树逐级进入，文件显示大小/类型，视频点击播放，
+/// 任意文件可共享，滑动删除（模型目录二次确认防误删使用中模型）。
+private struct DirectoryView: View {
+    let title: String
+    let directory: URL
+    let onPlay: (URL) -> Void
+    let onShare: (URL) -> Void
+    @State private var entries: [URL] = []
+    @State private var pendingDelete: URL?
+
+    var body: some View {
+        List {
+            if entries.isEmpty {
+                Text("空目录").foregroundStyle(.secondary)
+            }
+            ForEach(entries, id: \.path) { url in
+                row(url)
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            if url.path.contains("WhisperModels") {
+                                pendingDelete = url
+                            } else {
+                                delete(url)
+                            }
+                        } label: { Label("删除", systemImage: "trash") }
+                        Button { onShare(url) } label: {
+                            Label("共享", systemImage: "square.and.arrow.up")
+                        }
+                    }
+            }
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { refresh() }
+        .alert("删除模型目录？", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } })) {
+            Button("取消", role: .cancel) { pendingDelete = nil }
+            Button("删除", role: .destructive) {
+                if let u = pendingDelete { delete(u) }
+                pendingDelete = nil
+            }
+        } message: {
+            Text("这是模型文件，删除后需重新下载；使用中的模型请先在设置里切换。")
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ url: URL) -> some View {
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if isDir {
+            NavigationLink {
+                DirectoryView(title: url.lastPathComponent, directory: url,
+                              onPlay: onPlay, onShare: onShare)
+            } label: {
+                HStack {
+                    Image(systemName: "folder.fill").foregroundStyle(.secondary)
+                    Text(url.lastPathComponent).lineLimit(1)
+                    Spacer()
+                    DirSizeText(url: url)
+                }
+            }
+        } else {
+            Button {
+                if isVideo(url) { onPlay(url) } else { onShare(url) }
+            } label: {
+                HStack {
+                    Image(systemName: isVideo(url) ? "film" : "doc")
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(url.lastPathComponent).lineLimit(1)
+                            .foregroundStyle(.primary)
+                        Text(meta(url)).font(.caption)
+                            .foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Spacer()
+                }
+            }
+        }
+    }
+
+    private func isVideo(_ url: URL) -> Bool {
+        ["mp4", "mov", "m4v", "mkv", "avi", "webm", "ts"]
+            .contains(url.pathExtension.lowercased())
+    }
+
+    private func meta(_ url: URL) -> String {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let ext = url.pathExtension.isEmpty ? "文件" : url.pathExtension.uppercased()
+        return "\(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)) · \(ext)"
+    }
+
+    private func refresh() {
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+        entries = items.sorted {
+            let da = (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let db = (try? $1.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if da != db { return da && !db }
+            return $0.lastPathComponent < $1.lastPathComponent
+        }
+    }
+
+    private func delete(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        refresh()
+    }
+}
+
+/// 目录占用大小（后台递归统计）
+private struct DirSizeText: View {
+    let url: URL
+    @State private var text = "…"
+    var body: some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            .task {
+                let total = await Task.detached(priority: .utility) {
+                    Self.directorySize(url)
+                }.value
+                text = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+            }
+    }
+    nonisolated static func directorySize(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: url,
+                                     includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])
+        else { return 0 }
+        var total: Int64 = 0
+        for case let item as URL in en {
+            let v = try? item.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if v?.isRegularFile == true { total += Int64(v?.fileSize ?? 0) }
+        }
+        return total
     }
 }

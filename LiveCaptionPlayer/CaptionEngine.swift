@@ -191,7 +191,7 @@ enum DownloadEndpoint: String, CaseIterable, Identifiable {
 enum ModelState: Equatable {
     case idle
     case downloading(model: WhisperModel, fraction: Double, downloaded: Int64, total: Int64)
-    case loading(local: Bool)
+    case loading(model: WhisperModel, local: Bool)
     case ready
     case failed(message: String, detail: String)
 }
@@ -210,7 +210,8 @@ final class CaptionEngine: ObservableObject {
         switch modelState {
         case .idle: return "模型未下载"
         case .downloading(_, let f, _, _): return "正在下载模型 \(Int(f * 100))%…"
-        case .loading(let local): return local ? "正在加载本地模型…" : "正在加载模型…"
+        case .loading(let m, let local):
+            return local ? "正在加载 \(m.shortName)…" : "正在加载 \(m.shortName)…"
         case .ready: return "模型就绪"
         case .failed(let m, _): return m
         }
@@ -220,6 +221,9 @@ final class CaptionEngine: ObservableObject {
     /// Qwen3-ASR 的 sherpa-onnx 识别器（与 whisper 二选一）
     private var sherpa: SherpaOnnxOfflineRecognizer?
     private var loadedModel: WhisperModel?
+    /// 最近一个已加载模型的实例缓存：切回时秒切（内存只保留一个旧的）
+    private var cachedWhisper: (model: WhisperModel, kit: WhisperKit)?
+    private var cachedSherpa: (model: WhisperModel, rec: SherpaOnnxOfflineRecognizer)?
     private var buffer: [Float] = []
     private let lock = NSLock()
     private var worker: Task<Void, Never>?
@@ -358,25 +362,58 @@ final class CaptionEngine: ObservableObject {
         if case .downloading = modelState { return }
         if case .loading = modelState { return }
         guard force || loadedModel != model || (whisper == nil && sherpa == nil) else { return }
-        // 本地已有完整模型：直接本地加载，跳过联网检查/下载
-        let check = Self.localModelCheck(for: model)
+        let switchStart = Date()
+        func logSwitch(_ how: String) {
+            let ms = Int(Date().timeIntervalSince(switchStart) * 1000)
+            addSystemLog(key: "model-switch-\(model.rawValue)-\(ms)",
+                         message: "[模型切换 \(model.shortName)：\(how)，耗时 \(ms)ms]")
+        }
+        // 缓存命中：切回最近加载过的模型秒切
+        if !force {
+            if let c = cachedWhisper, c.model == model {
+                if let cur = loadedModel, let w = whisper { cachedWhisper = (cur, w) }
+                whisper = c.kit; sherpa = nil; loadedModel = model
+                activeModel = model; modelState = .ready
+                logEnvironmentChange(); logSwitch("缓存命中")
+                startWorkerIfNeeded(); return
+            }
+            if let c = cachedSherpa, c.model == model {
+                if let cur = loadedModel, let r = sherpa { cachedSherpa = (cur, r) }
+                sherpa = c.rec; whisper = nil; loadedModel = model
+                activeModel = model; modelState = .ready
+                logEnvironmentChange(); logSwitch("缓存命中")
+                startWorkerIfNeeded(); return
+            }
+        }
+        // 先切到加载状态让 UI 立刻有反馈，耗时操作全放后台
+        modelState = .loading(model: model, local: true)
+        await Task.yield()
+        // 本地已有完整模型：直接本地加载，跳过联网检查/下载（目录扫描放后台不卡 UI）
+        let check = await Task.detached(priority: .userInitiated) {
+            Self.localModelCheck(for: model)
+        }.value
         addSystemLog(key: "model-check-\(model.rawValue)-\(check.found != nil)",
                      message: "[本地模型检查 \(model.shortName)：\(check.detail)]")
         if let local = check.found {
-            modelState = .loading(local: true)
             if model.isSherpa {
                 if await loadSherpa(model, folder: local) { return }
                 // 加载失败落到下面重新下载
             } else {
             if model.isKotoba { Self.sanitizeKotobaConfig(folder: local) }
             do {
-                whisper = try await WhisperKit(WhisperKitConfig(
-                    model: model.rawValue,
-                    modelEndpoint: endpoint.url,
-                    modelFolder: local.path,
-                    tokenizerFolder: model.isKotoba ? local : nil,
-                    download: false
-                ))
+                let kit = try await Task.detached(priority: .userInitiated) {
+                    try await WhisperKit(WhisperKitConfig(
+                        model: model.rawValue,
+                        modelEndpoint: endpoint.url,
+                        modelFolder: local.path,
+                        tokenizerFolder: model.isKotoba ? local : nil,
+                        download: false
+                    ))
+                }.value
+                if let cur = loadedModel, let w = whisper, cur != model {
+                    cachedWhisper = (cur, w)
+                }
+                whisper = kit
                 sherpa = nil
                 loadedModel = model
                 logEnvironmentChange()
@@ -401,7 +438,7 @@ final class CaptionEngine: ObservableObject {
                                   detail: "download finished but folder incomplete")
             return
         }
-        modelState = .loading(local: false)
+        modelState = .loading(model: model, local: false)
         if model.isSherpa {
             if await loadSherpa(model, folder: folder) { return }
             modelState = .failed(message: "\(model.shortName) 加载失败，请重试",
@@ -410,13 +447,19 @@ final class CaptionEngine: ObservableObject {
         }
         if model.isKotoba { Self.sanitizeKotobaConfig(folder: folder) }
         do {
-            whisper = try await WhisperKit(WhisperKitConfig(
-                model: model.rawValue,
-                modelEndpoint: endpoint.url,
-                modelFolder: folder.path,
-                tokenizerFolder: model.isKotoba ? folder : nil,
-                download: false
-            ))
+            let kit = try await Task.detached(priority: .userInitiated) {
+                try await WhisperKit(WhisperKitConfig(
+                    model: model.rawValue,
+                    modelEndpoint: endpoint.url,
+                    modelFolder: folder.path,
+                    tokenizerFolder: model.isKotoba ? folder : nil,
+                    download: false
+                ))
+            }.value
+            if let cur = loadedModel, let w = whisper, cur != model {
+                cachedWhisper = (cur, w)
+            }
+            whisper = kit
             sherpa = nil
             loadedModel = model
                 logEnvironmentChange()
@@ -483,6 +526,9 @@ final class CaptionEngine: ObservableObject {
             }
         }.value
         guard let recognizer else { return false }
+        if let cur = loadedModel, let r = sherpa, cur != model {
+            cachedSherpa = (cur, r)
+        }
         sherpa = recognizer
         whisper = nil
         loadedModel = model
