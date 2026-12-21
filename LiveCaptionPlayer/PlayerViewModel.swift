@@ -141,7 +141,16 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func togglePlay() {
-        if player.rate > 0 { player.pause() } else { player.play(); player.rate = rate }
+        if player.rate > 0 {
+            player.pause()
+        } else if duration > 0, currentTime >= duration - 0.5 {
+            // 已播完再点播放 = 重播：seek 回开头（seek 内 reset +
+            // startPrefetch 重新触发预识别并清时间线），再播放
+            seek(to: 0)
+            player.play(); player.rate = rate
+        } else {
+            player.play(); player.rate = rate
+        }
     }
 
     func seek(to seconds: Double) {

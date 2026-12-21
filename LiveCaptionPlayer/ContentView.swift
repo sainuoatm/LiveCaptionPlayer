@@ -350,7 +350,8 @@ struct ContentView: View {
                         .transition(.opacity)
                     }
                 }
-                .animation(.easeInOut(duration: 0.25),
+                // 换句淡入淡出平滑过渡（配合最短显示 2 秒，不闪换）
+                .animation(.easeInOut(duration: 0.35),
                            value: captions.lines.map(\.id))
                 .padding(position == .bottom ? .bottom : .top,
                          position == .bottom

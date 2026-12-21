@@ -269,6 +269,22 @@ final class CaptionEngine: ObservableObject {
     static let captionGraceSeconds: Double = 2
     /// 合并条目显示时长上限：碎片合并后 end 可能被拉到 13s，显示最长 8s 淡出
     static let maxDisplaySeconds: Double = 8
+    /// 每条字幕最短显示秒数：滚动窗口每 3 秒刷一句时不许刚上屏就被换掉，
+    /// 换句/淡出都等满 2 秒（预识别与实时统一，观感优化）
+    static let minDisplaySeconds: Double = 2
+    /// 暂缓的碎片句：<4 字或未完句先不上屏，等下一窗口合并/补全后再上，
+    /// 避免碎片单独闪现；等满一窗仍无下文则照常上屏（短应答不丢）
+    private struct HeldCaption {
+        var text: String
+        var start: Double
+        var end: Double
+        var infer: Double
+        var ctx: Bool
+        var windowStart: Double
+        var chunkEndWall: Date
+    }
+    private var heldRealtime: HeldCaption?
+    private var heldPrefetch: HeldCaption?
     private var lastPrefetchURLString: String?
     /// 系统提示去重：同类只记一次（换视频时清空）
     private var systemLogKeys = Set<String>()
@@ -1003,6 +1019,8 @@ final class CaptionEngine: ObservableObject {
         pending = []
         timeline = []
         shownTimelineId = nil
+        heldRealtime = nil
+        heldPrefetch = nil
         // 不取消预识别循环：seek/load 紧接着会 startPrefetch 更新目标位置，
         // 正在读取的段读完后按 epoch 丢弃结果即可（取消会让 Reader/导出
         // 报 -11838 操作已停止，并被误记为预识别不可用）
@@ -1032,8 +1050,13 @@ final class CaptionEngine: ObservableObject {
         // 同一视频、同一位置的重复触发（load+续播 seek 等连发）直接忽略：
         // 旧实现每次都清空 timeline 并自增 epoch，正在识别的结果被 epoch
         // 丢弃、已入队字幕被清掉，慢模型（kotoba）永远追不上、永不上屏
+        // 重播/seek 回开头时不能走这条忽略：上一轮已到片尾
+        // （prefetchFinished）或失败、或 reset() 已清时间线时，
+        // 必须重新触发并清状态，否则全程退回实时（真机日志：
+        // 重播报「已到片尾」后预识别再没起来）
         if sameVideo, prefetchLoopRunning, abs(from - prefetchFrom) < 1.5,
-           coveredUntil > from {
+           coveredUntil > from, !prefetchFinished, !prefetchFailed,
+           !timeline.isEmpty {
             prefetchTriggerCount += 1
             addSystemLog(key: "prefetch-dup-trigger-\(prefetchTriggerCount)",
                          message: "[预识别重复触发已忽略：from=\(String(format: "%.1f", from))s 已覆盖到 \(String(format: "%.1f", coveredUntil))s，不清时间线]")
@@ -1047,6 +1070,8 @@ final class CaptionEngine: ObservableObject {
         prefetchFinished = false
         timeline = []
         shownTimelineId = nil
+        heldPrefetch = nil
+        loggedTimelineIds.removeAll()
         prefetchEpoch += 1
         prefetchTriggerCount += 1
         let trigger = prefetchTriggerCount
@@ -1198,21 +1223,43 @@ final class CaptionEngine: ObservableObject {
                             break
                         }
                         for seg in segments {
-                            let segStartTime = segStart + offset + seg.start
+                            var segText = seg.text
+                            var segStartTime = segStart + offset + seg.start
                             let segEndTime = segStart + offset + max(seg.end, seg.start)
+                            // 暂缓的碎片与本句的关系：本句已包含碎片（变体补全）
+                            // 则碎片作废只留更完整的一条；本句是碎片的续句则
+                            // 合并后一起上屏；无关则先把碎片入队再处理本句
+                            if let held = heldPrefetch {
+                                if Self.isSimilar(held.text, segText)
+                                    || segText.contains(held.text) {
+                                    logTimelineDecision("碎片被更完整变体取代，丢弃「\(String(held.text.prefix(20)))」")
+                                    heldPrefetch = nil
+                                } else if Self.shouldMerge(prevText: held.text,
+                                                           prevEnd: held.end,
+                                                           nextStart: segStartTime)
+                                            || (Self.endsWithParticle(held.text)
+                                                && segStartTime - held.end < chunkStep + 1.5) {
+                                    segText = held.text + segText
+                                    segStartTime = held.start
+                                    heldPrefetch = nil
+                                    logTimelineDecision("碎片合并续句后入队「\(String(segText.prefix(20)))」")
+                                } else {
+                                    flushHeldPrefetch(reason: "下一句无关")
+                                }
+                            }
                             // 幻听循环：与上一句已接受文本相同/高度相似且时间
                             // 接近（静音/音乐段 prompt 引发，如同句连刷 5 次）——
                             // 只保留第一条，后续丢弃并清空上下文 prompt 防循环
                             if let accepted = lastPrefetchAccepted,
                                segStartTime - accepted.start <= 15,
-                               Self.isRepeatLoop(accepted.text, seg.text) {
-                                logTimelineDecision("幻听循环去重丢弃「\(String(seg.text.prefix(20)))」@\(String(format: "%.0f", segStartTime))s")
+                               Self.isRepeatLoop(accepted.text, segText) {
+                                logTimelineDecision("幻听循环去重丢弃「\(String(segText.prefix(20)))」@\(String(format: "%.0f", segStartTime))s")
                                 lastPrefetchText = nil
                                 continue
                             }
                             let entry = TimedCaption(start: segStartTime,
                                                      end: segEndTime,
-                                                     original: seg.text, translated: nil,
+                                                     original: segText, translated: nil,
                                                      inferSeconds: infer, contextUsed: ctx,
                                                      windowStart: segStart + offset)
                             // 时间段去重（优先于句子合并）：滚动窗口重叠会让
@@ -1228,10 +1275,12 @@ final class CaptionEngine: ObservableObject {
                                 continue
                             }
                             // 句子合并：间隔短且前句未完结则并入上一条（时间线按真实时间戳排队）
-                            if var last = timeline.last,
+                            // 正在显示的那条绝不被合并改写（变体不上屏替换）：
+                            // 续句单独入队，上一条显示满最短时长后自然换句
+                            if var last = timeline.last, last.id != shownTimelineId,
                                Self.shouldMerge(prevText: last.original, prevEnd: last.end,
                                                 nextStart: segStartTime) {
-                                last.original += seg.text
+                                last.original += segText
                                 last.end = max(last.end, segEndTime)
                                 last.translated = nil
                                 last.translatedSource = nil
@@ -1243,24 +1292,46 @@ final class CaptionEngine: ObservableObject {
                             }
                             let dup = timeline.suffix(3).contains {
                                 abs($0.start - entry.start) <= 4
-                                    && Self.isSimilar($0.original, seg.text)
+                                    && Self.isSimilar($0.original, segText)
                             }
                             if dup {
-                                logTimelineDecision("相似重复丢弃「\(String(seg.text.prefix(20)))」@\(String(format: "%.0f", segStartTime))s")
+                                logTimelineDecision("相似重复丢弃「\(String(segText.prefix(20)))」@\(String(format: "%.0f", segStartTime))s")
                                 // 窗口重叠的正常重复也清上下文，避免喂出循环
                                 lastPrefetchText = nil
+                                continue
+                            }
+                            // 碎片短句（<4 字或未完句）暂缓入队，等下一窗口
+                            // 合并/补全后再上屏，不单独闪现
+                            if Self.isFragment(segText) {
+                                heldPrefetch = HeldCaption(
+                                    text: segText, start: segStartTime,
+                                    end: segEndTime, infer: infer, ctx: ctx,
+                                    windowStart: segStart + offset,
+                                    chunkEndWall: Date())
+                                logTimelineDecision("碎片暂缓「\(String(segText.prefix(20)))」@\(String(format: "%.0f", segStartTime))s，等下一窗合并")
+                                lastPrefetchText = segText
+                                lastPrefetchAccepted = (segText, segStartTime)
                                 continue
                             }
                             timeline.append(entry)
                             logTimelineDecision("入队「\(String(entry.original.prefix(20)))」@\(String(format: "%.0f", entry.start))-\(String(format: "%.0f", entry.end))s 播放=\(String(format: "%.0f", videoTimeProvider()))s\(entry.end + Self.captionGraceSeconds < videoTimeProvider() ? "（入队时已过期，不会上屏）" : "")")
                             timeline.sort { $0.start < $1.start }
-                            lastPrefetchText = seg.text
-                            lastPrefetchAccepted = (seg.text, segStartTime)
+                            lastPrefetchText = segText
+                            lastPrefetchAccepted = (segText, segStartTime)
                         }
                     } else {
                         logTimelineDecision("窗 \(String(format: "%.0f", segStart + offset))s 识别无输出（静音/全被过滤，见识别原始日志）")
+                        // 静音窗说明碎片后面没续句了：等满一窗照常入队
+                        if let held = heldPrefetch,
+                           segStart + offset > held.end {
+                            flushHeldPrefetch(reason: "后续静音")
+                        }
                     }
                     offset += chunkStep
+                }
+                if let held = heldPrefetch,
+                   segStart + segSeconds > held.end + effectiveWindowSeconds {
+                    flushHeldPrefetch(reason: "等满一窗无续句")
                 }
                 if loopId == prefetchLoopId, epoch == prefetchEpoch {
                     coveredUntil = segStart + segSeconds
@@ -1597,11 +1668,11 @@ final class CaptionEngine: ObservableObject {
             return kept
         }
         let longestExisting = overlapping.max {
-            Self.normalizedLength(timeline[$0].original)
-                < Self.normalizedLength(timeline[$1].original)
+            Self.completenessScore(timeline[$0].original)
+                < Self.completenessScore(timeline[$1].original)
         }!
-        if Self.normalizedLength(entry.original)
-            > Self.normalizedLength(timeline[longestExisting].original) {
+        if Self.completenessScore(entry.original)
+            > Self.completenessScore(timeline[longestExisting].original) {
             // 后到且更完整：替换先到的（保留 id，时间取并集），删其余变体
             var replaced = timeline[overlapping[0]]
             replaced.start = min(replaced.start, entry.start)
@@ -1629,23 +1700,35 @@ final class CaptionEngine: ObservableObject {
 
     /// 时间线命中则直接上屏，返回 true 表示当前由预识别覆盖
     private func showFromTimeline() -> Bool {
-        guard prefetchEnabled, !timeline.isEmpty else { return false }
+        guard prefetchEnabled else { return false }
         let t = videoTimeProvider() + displayDelay
+        // 暂缓碎片已到上屏时间还没等到续句（预识别落后时）：先入队
+        if let held = heldPrefetch, t >= held.start {
+            flushHeldPrefetch(reason: "已到上屏时间")
+        }
+        guard !timeline.isEmpty else { return false }
         guard let entry = timeline.last(
             where: { $0.start <= t
                 && t < min($0.end, $0.start + Self.maxDisplaySeconds)
                     + Self.captionGraceSeconds }) else {
             // 当前无句：已显示的那句过了结束时间+宽限就淡出消失，
             // 不能一直挂着（旧实现这里直接 return，最后一句永不消失）；
-            // 下一句到来时由下面的命中逻辑直接替换
+            // 但最短显示 2 秒没满不淡出，防碎片一闪而过
             if shownTimelineId != nil,
-               let shown = lines.first, t >= shown.endTime + Self.captionGraceSeconds {
+               let shown = lines.first, t >= shown.endTime + Self.captionGraceSeconds,
+               Date().timeIntervalSince(shown.shownAt) >= Self.minDisplaySeconds {
                 lines = []
                 shownTimelineId = nil
             }
             return coveredUntil > t + 3
         }
         if shownTimelineId != entry.id {
+            // 换句等满最短显示：当前句刚上屏不满 2 秒时先留着，
+            // 下一句稍后自然接上，不每 3 秒闪换
+            if shownTimelineId != nil, let shown = lines.first,
+               Date().timeIntervalSince(shown.shownAt) < Self.minDisplaySeconds {
+                return true
+            }
             shownTimelineId = entry.id
             lines = [CaptionLine(original: entry.original, translated: entry.translated,
                                  translatedSource: entry.translatedSource,
@@ -1692,13 +1775,62 @@ final class CaptionEngine: ObservableObject {
         where lines[idx].id == id || shownTimelineId == id {
             lines[idx].translated = translated
             lines[idx].translatedSource = source
-            lines[idx].shownAt = Date()
+            // 不重置 shownAt：最短显示从原文上屏起算，译文回填不拖延换句
         }
+    }
+
+    /// 暂缓碎片（预识别）入时间线：等满一窗/下一句无关/已到上屏时间时调用
+    private func flushHeldPrefetch(reason: String) {
+        guard let held = heldPrefetch else { return }
+        heldPrefetch = nil
+        let entry = TimedCaption(start: held.start, end: held.end,
+                                 original: held.text, translated: nil,
+                                 inferSeconds: held.infer, contextUsed: held.ctx,
+                                 windowStart: held.windowStart)
+        if resolveTimelineVariant(entry) == nil {
+            timeline.append(entry)
+            timeline.sort { $0.start < $1.start }
+        }
+        logTimelineDecision("碎片暂缓结束入队（\(reason)）「\(String(held.text.prefix(20)))」")
+    }
+
+    /// 暂缓碎片（实时）入待显示队列并记日志
+    private func flushHeldRealtime(reason: String) {
+        guard let held = heldRealtime else { return }
+        heldRealtime = nil
+        let line = CaptionLine(original: held.text, translated: nil,
+                               videoTime: held.start, endTime: held.end,
+                               inferSeconds: held.infer)
+        pending.append((line, Date().addingTimeInterval(max(displayDelay, 0)),
+                        held.chunkEndWall))
+        addDebug(DebugEntry(id: line.id, videoTime: held.start,
+                            original: held.text, translated: nil,
+                            inferSeconds: held.infer, contextUsed: held.ctx,
+                            sentenceEnd: held.end, windowStart: held.windowStart))
+        _ = reason
     }
 
     private func flushPending() {
         let now = Date()
+        // 暂缓碎片等满一窗（步进+余量）仍无续句：照常上屏，短应答不丢
+        if let held = heldRealtime,
+           now.timeIntervalSince(held.chunkEndWall) > stepSeconds + 1.5 {
+            flushHeldRealtime(reason: "等满一窗无续句")
+        }
         while let first = pending.first, first.release <= now {
+            // 最短显示：上一句不满 2 秒不换句（保留 1 句模式），
+            // 待显示的在队列里等，worker 每 100ms 再试
+            if keepCount <= 1, let current = lines.last,
+               current.id != first.line.id,
+               now.timeIntervalSince(current.shownAt) < Self.minDisplaySeconds {
+                break
+            }
+            // 队列积压时过期句直接丢，不追赶式连刷
+            if pending.count > 1,
+               videoTimeProvider() - first.line.videoTime > 8 {
+                pending.removeFirst()
+                continue
+            }
             var line = first.line
             line.shownAt = now
             lines.append(line)
@@ -1714,11 +1846,10 @@ final class CaptionEngine: ObservableObject {
         // 就消失（至少显示 1 秒防一闪而过）；墙钟停留超时兜底（暂停时）
         let vt = videoTimeProvider()
         lines.removeAll {
-            vt >= $0.videoTime + Self.maxDisplaySeconds + Self.captionGraceSeconds
-                && now.timeIntervalSince($0.shownAt) >= 1
-                || now.timeIntervalSince($0.shownAt) > holdSeconds
-                || ($0.endTime > 0 && vt >= $0.endTime + Self.captionGraceSeconds
-                    && now.timeIntervalSince($0.shownAt) >= 1)
+            now.timeIntervalSince($0.shownAt) >= Self.minDisplaySeconds
+                && (vt >= $0.videoTime + Self.maxDisplaySeconds + Self.captionGraceSeconds
+                    || now.timeIntervalSince($0.shownAt) > max(holdSeconds, Self.minDisplaySeconds)
+                    || ($0.endTime > 0 && vt >= $0.endTime + Self.captionGraceSeconds))
         }
     }
 
@@ -1922,6 +2053,34 @@ final class CaptionEngine: ObservableObject {
         }
     }
 
+    /// 句尾标点完整句（。！？等收尾）
+    static func hasSentenceFinalPunctuation(_ text: String) -> Bool {
+        guard let last = text.trimmingCharacters(in: .whitespacesAndNewlines).last
+        else { return false }
+        return "。！？!?…」』）)".contains(last)
+    }
+
+    static func endsWithParticle(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let particles = ["の", "は", "が", "を", "に", "へ", "と", "で", "も",
+                         "や", "な", "て", "し", "から", "けど", "ので", "、", "，"]
+        return particles.contains { t.hasSuffix($0) }
+    }
+
+    /// 碎片短句：<4 字或未完句。先暂缓等下一窗口合并/补全，不单独闪现
+    static func isFragment(_ text: String) -> Bool {
+        normalizedLength(text) < 4 || isIncompleteSentence(text)
+    }
+
+    /// 完整度评分：变体只留最完整一条——句尾标点完整句优先，其次更长，
+    /// 未完句扣分
+    static func completenessScore(_ text: String) -> Int {
+        var score = normalizedLength(text)
+        if hasSentenceFinalPunctuation(text) { score += 8 }
+        if isIncompleteSentence(text) { score -= 4 }
+        return score
+    }
+
     /// 前句是否未完结：无句末标点，或以助词/接续词结尾
     static func isIncompleteSentence(_ text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1934,10 +2093,14 @@ final class CaptionEngine: ObservableObject {
         return t.count <= 12
     }
 
-    /// 相邻识别结果是否合并：间隔 <1.5s 且前句未完结
+    /// 相邻识别结果是否合并：前句未完结且下一句紧随其后。
+    /// 滚动窗口重叠时续句 start 比前句 end 早一个步进（如 6s 窗/3s 步进
+    /// gap=-3），旧的 gap>-2.5 把续句挡在外面、两条碎片轮流上屏；
+    /// 放宽到 -8，但前句 <6 字不合并（「ごめん」类短幻听别粘上下一句）
     static func shouldMerge(prevText: String, prevEnd: Double, nextStart: Double) -> Bool {
         let gap = nextStart - prevEnd
-        return gap < 1.5 && gap > -2.5 && isIncompleteSentence(prevText)
+        return gap < 1.5 && gap > -8 && normalizedLength(prevText) >= 6
+            && isIncompleteSentence(prevText)
     }
 
     /// 上下文复读去重：识别结果以 prompt（上一句）或其尾部片段开头时剥离，
@@ -2185,44 +2348,98 @@ final class CaptionEngine: ObservableObject {
         lock.unlock()
 
         guard let (segments, infer, ctx) = await transcribeChunk(
-            chunk, context: contextEnabled ? lastRealtimeText : nil) else { return }
+            chunk, context: contextEnabled ? lastRealtimeText : nil) else {
+            // 静音窗：暂缓碎片后面没续句，等满一窗照常上屏
+            if heldRealtime != nil { flushHeldRealtime(reason: "后续静音") }
+            flushPending()
+            return
+        }
         for seg in segments {
+            var segText = seg.text
             // 句子真实起止 = 窗口起始 + segment 相对时间
-            let sentenceStart = max(windowStart + seg.start, 0)
+            var sentenceStart = max(windowStart + seg.start, 0)
             let sentenceEnd = max(windowStart + max(seg.end, seg.start), sentenceStart)
+            // 暂缓碎片与本句的关系（与预识别同一策略）：本句包含碎片
+            // 则只留更完整的一条；续句则合并后上屏；无关先放行碎片
+            if let held = heldRealtime {
+                if Self.isSimilar(held.text, segText) || segText.contains(held.text) {
+                    heldRealtime = nil
+                } else if Self.shouldMerge(prevText: held.text, prevEnd: held.end,
+                                           nextStart: sentenceStart)
+                            || (Self.endsWithParticle(held.text)
+                                && sentenceStart - held.end < stepSeconds + 1.5) {
+                    segText = held.text + segText
+                    sentenceStart = held.start
+                    heldRealtime = nil
+                } else {
+                    flushHeldRealtime(reason: "下一句无关")
+                }
+            }
             // 幻听循环：与上一句已接受文本相同/高度相似只保留第一条，
             // 后续丢弃；连续重复清上下文 prompt 防循环（与预识别同一规则）
             if let accepted = lastRealtimeAccepted,
                sentenceStart - accepted.start <= 15,
-               Self.isRepeatLoop(accepted.text, seg.text) {
+               Self.isRepeatLoop(accepted.text, segText) {
                 realtimeDupStreak += 1
                 if realtimeDupStreak >= 2 { lastRealtimeText = nil }
                 continue
             }
-            // 先上屏、后合并：能并入上一句就更新已显示/待显示的那条，不延迟
-            if mergeIntoPrevious(text: seg.text, start: sentenceStart, end: sentenceEnd) {
+            // 能并入待显示的上一句就合并（还没上屏，合并无闪烁）；
+            // 已上屏的那条绝不改写，续句走暂缓/排队自然换句
+            if mergeIntoPrevious(text: segText, start: sentenceStart, end: sentenceEnd) {
                 realtimeDupStreak = 0
-                let merged = pending.last?.line.original ?? lines.last?.original ?? seg.text
+                let merged = pending.last?.line.original ?? segText
                 lastRealtimeText = merged
                 lastRealtimeAccepted = (merged, sentenceStart)
                 continue
             }
-            let recentTexts = (pending.suffix(2).map(\.line.original)
-                               + [lines.last?.original].compactMap { $0 })
-            if recentTexts.contains(where: { Self.isSimilar($0, seg.text) }) {
+            // 变体：与已上屏/待显示同句不同版本只留最完整一条——
+            // 已上屏的不替换（只延长停留），待显示的可用更完整版替换
+            if let shown = lines.last, Self.isSimilar(shown.original, segText) {
+                if sentenceEnd > shown.endTime {
+                    lines[lines.count - 1].endTime = sentenceEnd
+                }
+                realtimeDupStreak += 1
+                if realtimeDupStreak >= 2 { lastRealtimeText = nil }
+                continue
+            }
+            if let idx = pending.indices.last(where: {
+                Self.isSimilar(pending[$0].line.original, segText)
+            }) {
+                if Self.completenessScore(segText)
+                    > Self.completenessScore(pending[idx].line.original) {
+                    pending[idx].line.original = segText
+                    pending[idx].line.endTime = max(pending[idx].line.endTime, sentenceEnd)
+                    pending[idx].line.translated = nil
+                    pending[idx].line.translatedSource = nil
+                    if let d = debugLog.firstIndex(where: { $0.id == pending[idx].line.id }) {
+                        debugLog[d].original = segText
+                        debugLog[d].translated = nil
+                        debugLog[d].translatedSource = nil
+                        debugLog[d].sentenceEnd = pending[idx].line.endTime
+                    }
+                }
                 realtimeDupStreak += 1
                 if realtimeDupStreak >= 2 { lastRealtimeText = nil }
                 continue
             }
             realtimeDupStreak = 0
-            lastRealtimeText = seg.text
-            lastRealtimeAccepted = (seg.text, sentenceStart)
-            let line = CaptionLine(original: seg.text, translated: nil,
+            lastRealtimeText = segText
+            lastRealtimeAccepted = (segText, sentenceStart)
+            // 碎片短句暂缓：等下一窗口合并/补全后再上屏，不单独闪现
+            if Self.isFragment(segText) {
+                heldRealtime = HeldCaption(text: segText, start: sentenceStart,
+                                           end: sentenceEnd, infer: infer, ctx: ctx,
+                                           windowStart: windowStart,
+                                           chunkEndWall: chunkEndWall)
+                continue
+            }
+            let line = CaptionLine(original: segText, translated: nil,
                                    videoTime: sentenceStart, endTime: sentenceEnd,
                                    inferSeconds: infer)
             pending.append((line, Date().addingTimeInterval(max(displayDelay, 0)), chunkEndWall))
             addDebug(DebugEntry(id: line.id, videoTime: sentenceStart,
-                                original: seg.text, translated: nil,
+                                original: segText, translated: nil,
                                 inferSeconds: infer, contextUsed: ctx,
                                 sentenceEnd: sentenceEnd, windowStart: windowStart))
         }
@@ -2251,18 +2468,8 @@ final class CaptionEngine: ObservableObject {
             apply(id: last.line.id, mergedText: merged)
             return true
         }
-        if let last = lines.last,
-           Self.shouldMerge(prevText: last.original, prevEnd: last.endTime,
-                            nextStart: start) {
-            let merged = last.original + text
-            lines[lines.count - 1].original = merged
-            lines[lines.count - 1].endTime = end
-            lines[lines.count - 1].translated = nil
-            lines[lines.count - 1].translatedSource = nil
-            lines[lines.count - 1].shownAt = Date() // 合并后延长停留
-            apply(id: last.id, mergedText: merged)
-            return true
-        }
+        // 已上屏的那条不合并改写（观感：变体/续句不上屏替换），
+        // 续句由调用方暂缓或排队，显示满最短时长后自然换句
         return false
     }
 }
