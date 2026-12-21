@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import WhisperKit
 
@@ -28,6 +29,16 @@ struct CaptionLine: Identifiable, Equatable {
     var shownAt: Date = Date()
 }
 
+/// 预识别字幕时间线一条
+struct TimedCaption: Identifiable, Equatable {
+    let id = UUID()
+    var start: Double
+    var end: Double
+    var original: String
+    var translated: String?
+    var inferSeconds: Double = 0
+}
+
 /// 调试日志一条
 struct DebugEntry: Identifiable, Equatable {
     let id: UUID
@@ -37,13 +48,16 @@ struct DebugEntry: Identifiable, Equatable {
     var inferSeconds: Double
     /// 语音窗口结束到字幕上屏的延迟（毫秒），上屏后回填
     var displayLatencyMs: Int?
+    /// 来源：预识别 / 实时 / 系统
+    var source: String = "实时"
 
     var text: String {
         let t = Int(videoTime)
         let stamp = String(format: "%02d:%02d.%d", t / 60, t % 60,
                            Int((videoTime - Double(t)) * 10))
         let latency = displayLatencyMs.map { " | 上屏延迟\($0)ms" } ?? ""
-        return "[\(stamp)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s\(latency)"
+        let src = " | \(source)"
+        return "[\(stamp)] \(original) | \(translated ?? "（未译）") | 耗时\(String(format: "%.1f", inferSeconds))s\(latency)\(src)"
     }
 }
 
@@ -123,6 +137,20 @@ final class CaptionEngine: ObservableObject {
     var videoTimeProvider: () -> Double = { 0 }
     private var pending: [(line: CaptionLine, release: Date, chunkEndWall: Date)] = []
 
+    // MARK: - 预识别（点播提前识别，字幕与语音同步上屏）
+    var prefetchEnabled = true
+    /// 提前量（秒）：15/30/60
+    var prefetchAhead: Double = 30
+    @Published private(set) var timeline: [TimedCaption] = []
+    private var prefetchTask: Task<Void, Never>?
+    private var prefetchAsset: AVURLAsset?
+    private var prefetchFrom: Double = 0
+    private var coveredUntil: Double = 0
+    private var prefetchFailed = false
+    private var prefetchFinished = false
+    private var loggedTimelineIds = Set<UUID>()
+    private var shownTimelineId: UUID?
+
     private let sampleRate = 16000
     private var windowSamples: Int { sampleRate * 3 }      // 3 秒窗口（v0.1.4 缩小降延迟）
     private var overlapSamples: Int { sampleRate }          // 1 秒重叠，每 2 秒步进推理
@@ -193,6 +221,166 @@ final class CaptionEngine: ObservableObject {
         lock.lock(); buffer.removeAll(); lock.unlock()
         lines = []
         pending = []
+        timeline = []
+        shownTimelineId = nil
+        prefetchTask?.cancel()
+        prefetchTask = nil
+    }
+
+    /// 播放/seek 后调用：从 from 处提前识别 prefetchAhead 秒
+    func startPrefetch(asset: AVURLAsset, from: Double) {
+        prefetchAsset = asset
+        prefetchFrom = from
+        coveredUntil = from
+        prefetchFailed = false
+        prefetchFinished = false
+        timeline = []
+        shownTimelineId = nil
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        guard prefetchEnabled else { return }
+        prefetchTask = Task { [weak self] in await self?.prefetchLoop() }
+    }
+
+    /// 设置里重新打开预识别时，从当前播放位置恢复
+    func resumePrefetchIfNeeded() {
+        guard prefetchEnabled, prefetchTask == nil, let asset = prefetchAsset else { return }
+        startPrefetch(asset: asset, from: videoTimeProvider())
+    }
+
+    private func prefetchLoop() async {
+        while !Task.isCancelled {
+            guard prefetchEnabled, !prefetchFailed, !prefetchFinished,
+                  let asset = prefetchAsset else { return }
+            guard isReady, enabled else {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                continue
+            }
+            let target = videoTimeProvider() + prefetchAhead
+            if coveredUntil >= target {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+            // 每次往前读 10 秒音频（只提前有限时长，不整片下载）
+            let segStart = coveredUntil
+            let segEnd = segStart + 10
+            do {
+                let samples = try await Self.readAudio(asset: asset, from: segStart, to: segEnd)
+                if Task.isCancelled { return }
+                if samples.count < sampleRate / 2 {
+                    prefetchFinished = true
+                    return
+                }
+                let segSeconds = Double(samples.count) / Double(sampleRate)
+                var offset = 0.0
+                while offset + 1.5 <= segSeconds {
+                    if Task.isCancelled { return }
+                    let startIdx = Int(offset * Double(sampleRate))
+                    let endIdx = min(startIdx + windowSamples, samples.count)
+                    let chunk = Array(samples[startIdx..<endIdx])
+                    if let (text, infer) = await transcribeChunk(chunk) {
+                        let entry = TimedCaption(start: segStart + offset,
+                                                 end: segStart + offset + 3,
+                                                 original: text, translated: nil,
+                                                 inferSeconds: infer)
+                        if timeline.last?.original != text,
+                           !(timeline.last?.original.contains(text) ?? false) {
+                            timeline.append(entry)
+                        }
+                    }
+                    offset += 2
+                }
+                coveredUntil = segStart + segSeconds
+                if segSeconds < 9 { prefetchFinished = true }
+            } catch {
+                prefetchFailed = true
+                debugLog.append(DebugEntry(
+                    id: UUID(), videoTime: videoTimeProvider(),
+                    original: "[预识别不可用（该流不支持提前读音频），退回实时识别]",
+                    translated: nil, inferSeconds: 0, source: "系统"))
+                return
+            }
+        }
+    }
+
+    /// 用 AVAssetReader 按时间范围读音频轨，转 16kHz 单声道 Float32
+    private nonisolated static func readAudio(asset: AVURLAsset,
+                                              from: Double, to: Double) async throws -> [Float] {
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let track = tracks.first else { throw NSError(domain: "prefetch", code: 1) }
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(
+            start: CMTime(seconds: from, preferredTimescale: 600),
+            end: CMTime(seconds: to, preferredTimescale: 600))
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 16000,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw NSError(domain: "prefetch", code: 2) }
+        reader.add(output)
+        guard reader.startReading() else {
+            throw reader.error ?? NSError(domain: "prefetch", code: 3)
+        }
+        var samples: [Float] = []
+        while reader.status == .reading {
+            guard let buffer = output.copyNextSampleBuffer() else { break }
+            if let block = CMSampleBufferGetDataBuffer(buffer) {
+                var length = 0
+                var pointer: UnsafeMutablePointer<Int8>?
+                if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil,
+                                               totalLengthOut: &length,
+                                               dataPointerOut: &pointer) == noErr,
+                   let pointer, length > 0 {
+                    let count = length / MemoryLayout<Float>.size
+                    pointer.withMemoryRebound(to: Float.self, capacity: count) { floats in
+                        samples.append(contentsOf: UnsafeBufferPointer(start: floats, count: count))
+                    }
+                }
+            }
+        }
+        if reader.status == .failed {
+            throw reader.error ?? NSError(domain: "prefetch", code: 4)
+        }
+        return samples
+    }
+
+    /// 时间线命中则直接上屏，返回 true 表示当前由预识别覆盖
+    private func showFromTimeline() -> Bool {
+        guard prefetchEnabled, !timeline.isEmpty else { return false }
+        let t = videoTimeProvider() + displayDelay
+        guard let entry = timeline.last(where: { $0.start <= t && t < $0.end + 1.5 }) else {
+            return coveredUntil > t + 3
+        }
+        if shownTimelineId != entry.id {
+            shownTimelineId = entry.id
+            lines = [CaptionLine(original: entry.original, translated: entry.translated,
+                                 videoTime: entry.start, inferSeconds: entry.inferSeconds)]
+            if loggedTimelineIds.insert(entry.id).inserted {
+                debugLog.append(DebugEntry(id: entry.id, videoTime: entry.start,
+                                           original: entry.original,
+                                           translated: entry.translated,
+                                           inferSeconds: entry.inferSeconds,
+                                           displayLatencyMs: 0, source: "预识别"))
+                if debugLog.count > 500 { debugLog.removeFirst(debugLog.count - 500) }
+            }
+        } else if let translated = entry.translated, lines.first?.translated == nil {
+            lines[0].translated = translated
+        }
+        return true
+    }
+
+    /// 翻译回填时间线（提前翻译，播放到时译文已就绪）
+    func noteTimelineTranslation(id: UUID, translated: String) {
+        if let idx = timeline.firstIndex(where: { $0.id == id }) {
+            timeline[idx].translated = translated
+        }
+        noteTranslation(lineId: id, translated: translated)
     }
 
     private func flushPending() {
@@ -266,11 +454,49 @@ final class CaptionEngine: ObservableObject {
         worker = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                self.flushPending()
-                await self.processOnce()
+                if !self.showFromTimeline() {
+                    self.flushPending()
+                    await self.processOnce()
+                }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
         }
+    }
+
+    /// 识别一段音频（实时与预识别共用），返回清洗后文本与推理耗时
+    private func transcribeChunk(_ chunk: [Float]) async -> (String, Double)? {
+        guard let whisper else { return nil }
+        let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(chunk.count, 1)))
+        guard rms > 0.005 else { return nil }
+        let options = DecodingOptions(
+            task: .transcribe,
+            language: language.code,
+            temperatureFallbackCount: 0,
+            detectLanguage: language == .auto,
+            skipSpecialTokens: true,
+            withoutTimestamps: true
+        )
+        // 注意：不要收紧 noSpeech/logProb/compression 阈值——会触发
+        // temperature fallback 多轮重试解码，字幕明显变慢（v0.1.3 教训）。
+        // 幻听过滤按 segment 字段后处理，不影响解码轮次。
+        let start = Date()
+        guard let results = try? await whisper.transcribe(audioArray: chunk, decodeOptions: options)
+        else { return nil }
+        let infer = Date().timeIntervalSince(start)
+        var text: String
+        if hallucinationFilter {
+            let segments = results.flatMap(\.segments).filter { segment in
+                !(segment.noSpeechProb > 0.6 && segment.avgLogprob > -0.5)
+                    && segment.noSpeechProb <= 0.85
+            }
+            text = segments.isEmpty ? "" : segments.map(\.text).joined()
+            text = Self.stripHallucination(text)
+        } else {
+            text = Self.stripSpecialTokens(results.map(\.text).joined())
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return nil }
+        return (text, infer)
     }
 
     private func processOnce() async {
@@ -284,40 +510,9 @@ final class CaptionEngine: ObservableObject {
         let chunkEndWall = Date().addingTimeInterval(-extraSeconds)
         lock.unlock()
 
-        // 简单能量 VAD：太安静跳过，避免幻听字幕
-        let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(chunk.count))
-        guard rms > 0.005 else { return }
-
-        var options = DecodingOptions(
-            task: .transcribe,
-            language: language.code,
-            temperatureFallbackCount: 0,
-            detectLanguage: language == .auto,
-            skipSpecialTokens: true,
-            withoutTimestamps: true
-        )
-        // 注意：不要收紧 noSpeech/logProb/compression 阈值——会触发
-        // temperature fallback 多轮重试解码，字幕明显变慢（v0.1.3 教训）。
-        // 幻听过滤改在下方按 segment 字段后处理，不影响解码轮次。
-        // chunk 是已播放音频，语音位置近似为当前播放时间减窗口长度
         let speechTime = max(videoTimeProvider() - Double(windowSamples) / Double(sampleRate), 0)
-        let start = Date()
-        guard let results = try? await whisper.transcribe(audioArray: chunk, decodeOptions: options) else { return }
-        let infer = Date().timeIntervalSince(start)
-        var text: String
-        if hallucinationFilter {
-            // 按 segment 的 noSpeechProb / avgLogprob 再过滤一层
-            let segments = results.flatMap(\.segments).filter { segment in
-                !(segment.noSpeechProb > 0.6 && segment.avgLogprob > -0.5)
-                    && segment.noSpeechProb <= 0.85
-            }
-            text = segments.isEmpty
-                ? ""
-                : segments.map(\.text).joined()
-            text = Self.stripHallucination(text)
-        } else {
-            text = Self.stripSpecialTokens(results.map(\.text).joined())
-        }
+        guard let (text0, infer) = await transcribeChunk(chunk) else { return }
+        var text = text0
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.contains("[BLANK_AUDIO]") else { return }
         let lastText = pending.last?.line.original ?? lines.last?.original

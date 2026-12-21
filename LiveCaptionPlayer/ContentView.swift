@@ -27,6 +27,8 @@ struct ContentView: View {
     @AppStorage("keepCount") private var keepCount = 1
     @AppStorage("debugMode") private var debugMode = false
     @AppStorage("hallucinationFilter") private var hallucinationFilter = true
+    @AppStorage("prefetchOn") private var prefetchOn = true
+    @AppStorage("prefetchAhead") private var prefetchAhead = 30.0
     @State private var refOriginalURL = ReferenceSubtitles.artplayerOriginalURL
     @State private var refTranslatedURL = ReferenceSubtitles.artplayerTranslatedURL
     @State private var copiedLog = false
@@ -126,6 +128,8 @@ struct ContentView: View {
             .onChange(of: languageRaw) { _, _ in applySettings() }
             .onChange(of: captionDelay) { _, _ in applySettings() }
             .onChange(of: keepCount) { _, _ in applySettings() }
+            .onChange(of: prefetchOn) { _, _ in applySettings() }
+            .onChange(of: prefetchAhead) { _, _ in applySettings() }
             .translationTask(
                 source: Locale.Language(identifier: "ja"),
                 target: Locale.Language(identifier: "zh-Hans")
@@ -141,6 +145,10 @@ struct ContentView: View {
                     for entry in captions.debugLog where entry.translated == nil {
                         if seen.insert(entry.id).inserted { pending.append((entry.id, entry.original)) }
                     }
+                    // 预识别时间线提前翻译，播放到时译文已就绪
+                    for entry in captions.timeline where entry.translated == nil {
+                        if seen.insert(entry.id).inserted { pending.append((entry.id, entry.original)) }
+                    }
                     for line in pending {
                         if let response = try? await session.translate(line.original) {
                             if let idx = captions.lines.firstIndex(where: { $0.id == line.id }) {
@@ -148,8 +156,8 @@ struct ContentView: View {
                                 // 译文刚到，延长停留避免立刻淡出
                                 captions.lines[idx].shownAt = Date()
                             }
-                            captions.noteTranslation(lineId: line.id,
-                                                     translated: response.targetText)
+                            captions.noteTimelineTranslation(id: line.id,
+                                                             translated: response.targetText)
                         }
                     }
                     try? await Task.sleep(nanoseconds: 100_000_000)
@@ -612,6 +620,12 @@ struct ContentView: View {
                 Section("字幕") {
                     Toggle("字幕开关（识别与显示）", isOn: $captionsOn)
                     Toggle("幻听过滤（去掉音乐段假字幕）", isOn: $hallucinationFilter)
+                    Toggle("预识别（提前识别，字幕与语音同步）", isOn: $prefetchOn)
+                    Picker("预识别提前量", selection: $prefetchAhead) {
+                        Text("15 秒").tag(15.0)
+                        Text("30 秒").tag(30.0)
+                        Text("60 秒").tag(60.0)
+                    }
                     Picker("显示模式", selection: $displayModeRaw) {
                         ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
@@ -685,6 +699,9 @@ struct ContentView: View {
         captions.displayDelay = captionDelay
         captions.keepCount = keepCount
         captions.hallucinationFilter = hallucinationFilter
+        captions.prefetchEnabled = prefetchOn
+        captions.prefetchAhead = prefetchAhead
+        captions.resumePrefetchIfNeeded()
     }
 
     private func play(_ raw: String, headers: [String: String] = [:]) {

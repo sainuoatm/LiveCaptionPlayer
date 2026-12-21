@@ -16,6 +16,7 @@ final class PlayerViewModel: ObservableObject {
     private var timeObserver: Any?
     weak var captions: CaptionEngine?
     private var currentURLString: String?
+    private var currentAsset: AVURLAsset?
     private var lastSavedSecond = -1
     private var pipController: AVPictureInPictureController?
     weak var playerLayer: AVPlayerLayer?
@@ -57,7 +58,9 @@ final class PlayerViewModel: ObservableObject {
         currentURLString = urlString.trimmingCharacters(in: .whitespaces)
         lastSavedSecond = -1
         player.replaceCurrentItem(with: item)
+        currentAsset = asset
         captions?.reset()
+        captions?.startPrefetch(asset: asset, from: 0)
         Task { await tap.install(on: item) }
         // 进度记忆：同 URL 续播（离结尾太近则从头）
         if let saved = Self.savedProgress(for: currentURLString ?? ""), saved > 5 {
@@ -81,6 +84,9 @@ final class PlayerViewModel: ObservableObject {
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
                     toleranceBefore: .zero, toleranceAfter: .zero)
         captions?.reset()
+        if let currentAsset {
+            captions?.startPrefetch(asset: currentAsset, from: target)
+        }
     }
 
     func seek(by delta: Double) {
