@@ -10,6 +10,8 @@ final class PlayerViewModel: ObservableObject {
     @Published var duration: Double = 0
     @Published var rate: Float = 1.0
     @Published var errorMessage: String?
+    /// 视频真实宽高比（宽/高），未知时 16:9；视频区按此自适应高度去黑边
+    @Published var videoAspect: Double = 16.0 / 9.0
 
     let player = AVPlayer()
     private let tap = AudioTap()
@@ -43,6 +45,13 @@ final class PlayerViewModel: ObservableObject {
                 self.currentTime = time.seconds.isFinite ? time.seconds : 0
                 if let d = self.player.currentItem?.duration.seconds, d.isFinite { self.duration = d }
                 self.isPlaying = self.player.rate > 0
+                if let size = self.player.currentItem?.presentationSize,
+                   size.width > 0, size.height > 0 {
+                    let aspect = Double(size.width / size.height)
+                    if abs(aspect - self.videoAspect) > 0.01 {
+                        self.videoAspect = aspect
+                    }
+                }
                 self.saveProgressIfNeeded()
             }
         }

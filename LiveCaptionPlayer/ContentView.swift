@@ -19,8 +19,8 @@ struct ContentView: View {
     @AppStorage("language") private var languageRaw = CaptionLanguage.japanese.rawValue
     @AppStorage("displayMode") private var displayModeRaw = CaptionDisplayMode.bilingual.rawValue
     @AppStorage("captionsOn") private var captionsOn = true
-    @AppStorage("fontSize") private var fontSize = 20.0
-    @AppStorage("captionOpacity") private var captionOpacity = 0.65
+    @AppStorage("fontSizeV2") private var fontSize = 18.0
+    @AppStorage("captionOpacityV2") private var captionOpacity = 0.45
     @AppStorage("captionPosition") private var positionRaw = CaptionPosition.bottom.rawValue
     @AppStorage("captionDelay") private var captionDelay = 0.0
     @AppStorage("downloadEndpoint") private var endpointRaw = DownloadEndpoint.mirror.rawValue
@@ -49,6 +49,7 @@ struct ContentView: View {
     @AppStorage("longPressRate") private var longPressRate = 2.0
     @AppStorage("captionOffsetY") private var captionOffsetY = 0.0
     @State private var captionDragStart: Double?
+    @State private var debugExpanded = false
 
     private var displayMode: CaptionDisplayMode {
         CaptionDisplayMode(rawValue: displayModeRaw) ?? .bilingual
@@ -88,17 +89,19 @@ struct ContentView: View {
 
     private var playerTab: some View {
         NavigationStack {
+            GeometryReader { geo in
             VStack(spacing: 0) {
+                // 视频全宽、按真实宽高比自适应高度（16:9 占满宽度无黑边），
+                // 竖屏视频最高占屏高 58%，下方留滚动区
                 videoArea(fullscreen: false)
-                    .aspectRatio(16 / 9, contentMode: .fit)
-                    .frame(maxWidth: .infinity)
+                    .frame(width: geo.size.width,
+                           height: min(geo.size.width / max(vm.videoAspect, 0.3),
+                                       geo.size.height * 0.58))
                     .background(Color.black)
+                    .clipped()
 
-                if controlsVisible || !vm.isPlaying {
-                    controlBar
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                }
-
+                ScrollView {
+                VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     TextField("粘贴视频直链（mp4 / m3u8）", text: $urlText)
                         .textFieldStyle(.roundedBorder)
@@ -110,7 +113,7 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
                     Button("播放") { play(urlText) }.buttonStyle(.borderedProminent)
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 12).padding(.top, 10)
 
                 if let error = vm.errorMessage {
                     Text(error).foregroundStyle(.red).font(.footnote)
@@ -124,6 +127,10 @@ struct ContentView: View {
                 if debugMode { debugPanel }
 
                 historyList
+                }
+                .padding(.bottom, 12)
+                }
+            }
             }
             .navigationTitle("实时字幕")
             .navigationBarTitleDisplayMode(.inline)
@@ -247,26 +254,32 @@ struct ContentView: View {
                         VStack(spacing: 1) {
                             if displayMode != .chineseOnly || line.translated == nil {
                                 Text(line.original)
-                                    .font(.system(size: max(fontSize - 5, 12)))
+                                    .font(.system(size: max(fontSize - 4, 11)))
                                     .foregroundStyle(.white.opacity(0.85))
+                                    .lineLimit(2).minimumScaleFactor(0.7)
                             }
                             if displayMode != .originalOnly, let translated = line.translated {
                                 Text(translated)
                                     .font(.system(size: fontSize, weight: .semibold))
                                     .foregroundStyle(.white)
+                                    .lineLimit(2).minimumScaleFactor(0.7)
                             }
                         }
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 10).padding(.vertical, 3)
+                        .padding(.horizontal, 8).padding(.vertical, 2)
                         .background(Color.black.opacity(captionOpacity))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                         .transition(.opacity)
                     }
                 }
                 .animation(.easeInOut(duration: 0.25),
                            value: captions.lines.map(\.id))
-                .padding(position == .bottom ? .bottom : .top, fullscreen ? 56 : 10)
-                .padding(.horizontal, 8)
+                .padding(position == .bottom ? .bottom : .top,
+                         position == .bottom
+                             ? ((controlsVisible || !vm.isPlaying) ? 52 : 10)
+                             : 10)
+                .padding(.horizontal, 20)
+                .animation(.easeInOut(duration: 0.2), value: controlsVisible)
                 .offset(y: captionOffsetY)
                 .gesture(
                     DragGesture(minimumDistance: 6)
@@ -323,7 +336,33 @@ struct ContentView: View {
                 .padding(.horizontal, 14).padding(.top, fullscreen ? 44 : 10)
                 Spacer()
             }
+            // 播放控制叠加层：单击显隐、播放中 4 秒自动隐藏，
+            // 不再占视频下方整行把画面挤小
+            if (controlsVisible || !vm.isPlaying), !locked {
+                VStack(spacing: 0) {
+                    Spacer()
+                    if !vm.isPlaying {
+                        Button { vm.togglePlay(); pokeControls() } label: {
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 56))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .shadow(radius: 6)
+                        }
+                        Spacer()
+                    }
+                    controlBar
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 18).padding(.bottom, fullscreen ? 18 : 8)
+                        .background(
+                            LinearGradient(
+                                colors: [.clear, .black.opacity(0.55)],
+                                startPoint: .top, endPoint: .bottom))
+                }
+                .transition(.opacity)
+            }
         }
+        .animation(.easeInOut(duration: 0.2), value: controlsVisible)
     }
 
     private func showHUD(icon: String, text: String, sticky: Bool = false) {
@@ -364,11 +403,6 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 16).padding(.top, 8)
                 Spacer()
-                if controlsVisible || !vm.isPlaying {
-                    controlBar
-                        .padding(.horizontal, 16).padding(.bottom, 12)
-                        .foregroundStyle(.white)
-                }
             }
         }
         .onAppear { requestOrientation(.landscapeRight) }
@@ -514,6 +548,7 @@ struct ContentView: View {
                     .font(.footnote)
             }
 
+            DisclosureGroup(isExpanded: $debugExpanded) {
             // 参考字幕对照（按当前播放时间）
             if reference.isLoaded {
                 VStack(alignment: .leading, spacing: 2) {
@@ -568,12 +603,16 @@ struct ContentView: View {
                         }
                     }
                 }
-                .frame(height: 150)
+                .frame(height: 120)
                 .onChange(of: captions.debugLog.count) { _, _ in
                     if let last = captions.debugLog.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
                 }
+            }
+            } label: {
+                Text(debugExpanded ? "收起日志" : "展开日志（\(captions.debugLog.count) 条）")
+                    .font(.footnote)
             }
         }
         .padding(10)
@@ -593,27 +632,36 @@ struct ContentView: View {
                 Text("暂无播放记录，粘贴直链开始播放")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 36)
         } else {
-            List {
-                Section("历史记录") {
-                    ForEach(history, id: \.self) { item in
+            VStack(alignment: .leading, spacing: 0) {
+                Text("历史记录").font(.footnote.bold()).foregroundStyle(.secondary)
+                    .padding(.horizontal, 12).padding(.top, 14).padding(.bottom, 4)
+                ForEach(history, id: \.self) { item in
+                    HStack(spacing: 8) {
                         Button {
                             urlText = item; play(item)
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "play.circle").foregroundStyle(.secondary)
                                 Text(item).lineLimit(1).font(.footnote)
+                                    .foregroundStyle(.primary)
                             }
                         }
+                        Spacer()
+                        Button {
+                            history.removeAll { $0 == item }
+                            UserDefaults.standard.set(history, forKey: "urlHistory")
+                        } label: {
+                            Image(systemName: "trash").font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    .onDelete { idx in
-                        history.remove(atOffsets: idx)
-                        UserDefaults.standard.set(history, forKey: "urlHistory")
-                    }
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    Divider().padding(.leading, 12)
                 }
             }
-            .listStyle(.plain)
         }
     }
 
@@ -650,7 +698,7 @@ struct ContentView: View {
                         Text("1 句（新句替换旧句）").tag(1)
                         Text("2 句").tag(2)
                     }
-                    HStack { Text("字号"); Slider(value: $fontSize, in: 14...34, step: 1)
+                    HStack { Text("字号"); Slider(value: $fontSize, in: 13...28, step: 1)
                         Text("\(Int(fontSize))").monospacedDigit() }
                     HStack { Text("背景透明度")
                         Slider(value: $captionOpacity, in: 0...1, step: 0.05)
