@@ -249,10 +249,13 @@ final class CaptionEngine: ObservableObject {
     }
 
     /// 播放/seek 后调用：从 from 处提前识别 prefetchAhead 秒
-    func startPrefetch(asset: AVURLAsset, from: Double) {
+    func startPrefetch(asset: AVURLAsset, from: Double,
+                       headers: [String: String] = [:]) {
         prefetchAsset = asset
         prefetchURL = asset.url
-        prefetchOptions = asset.options
+        // AVURLAsset 没有公开 options 属性，请求头由播放器显式传入
+        prefetchOptions = headers.isEmpty
+            ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
         if lastPrefetchURLString != asset.url.absoluteString {
             lastPrefetchURLString = asset.url.absoluteString
             systemLogKeys.removeAll()
@@ -273,7 +276,8 @@ final class CaptionEngine: ObservableObject {
     /// 设置里重新打开预识别时，从当前播放位置恢复
     func resumePrefetchIfNeeded() {
         guard prefetchEnabled, prefetchTask == nil, let asset = prefetchAsset else { return }
-        startPrefetch(asset: asset, from: videoTimeProvider())
+        let headers = prefetchOptions["AVURLAssetHTTPHeaderFieldsKey"] as? [String: String] ?? [:]
+        startPrefetch(asset: asset, from: videoTimeProvider(), headers: headers)
     }
 
     private func prefetchLoop() async {

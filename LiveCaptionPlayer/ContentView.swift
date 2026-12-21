@@ -57,6 +57,14 @@ struct ContentView: View {
         CaptionPosition(rawValue: positionRaw) ?? .bottom
     }
 
+    /// 设置聚合签名：任一设置变化统一 applySettings，避免多个 onChange 拖慢类型检查
+    private var settingsSignature: String {
+        [String(captionsOn), String(hallucinationFilter), languageRaw,
+         String(captionDelay), String(keepCount), String(prefetchOn),
+         String(prefetchAhead), String(windowSeconds), String(contextOn)]
+            .joined(separator: "|")
+    }
+
     private var appVersion: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
@@ -125,15 +133,7 @@ struct ContentView: View {
                     Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 }
             }
-            .onChange(of: captionsOn) { _, _ in applySettings() }
-            .onChange(of: hallucinationFilter) { _, _ in applySettings() }
-            .onChange(of: languageRaw) { _, _ in applySettings() }
-            .onChange(of: captionDelay) { _, _ in applySettings() }
-            .onChange(of: keepCount) { _, _ in applySettings() }
-            .onChange(of: prefetchOn) { _, _ in applySettings() }
-            .onChange(of: prefetchAhead) { _, _ in applySettings() }
-            .onChange(of: windowSeconds) { _, _ in applySettings() }
-            .onChange(of: contextOn) { _, _ in applySettings() }
+            .onChange(of: settingsSignature) { _, _ in applySettings() }
             .translationTask(
                 source: Locale.Language(identifier: "ja"),
                 target: Locale.Language(identifier: "zh-Hans")

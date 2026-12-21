@@ -17,6 +17,7 @@ final class PlayerViewModel: ObservableObject {
     weak var captions: CaptionEngine?
     private var currentURLString: String?
     private var currentAsset: AVURLAsset?
+    private var currentHeaders: [String: String] = [:]
     private var lastSavedSecond = -1
     private var pipController: AVPictureInPictureController?
     weak var playerLayer: AVPlayerLayer?
@@ -59,8 +60,9 @@ final class PlayerViewModel: ObservableObject {
         lastSavedSecond = -1
         player.replaceCurrentItem(with: item)
         currentAsset = asset
+        currentHeaders = headers
         captions?.reset()
-        captions?.startPrefetch(asset: asset, from: 0)
+        captions?.startPrefetch(asset: asset, from: 0, headers: headers)
         Task { await tap.install(on: item) }
         // 进度记忆：同 URL 续播（离结尾太近则从头）
         if let saved = Self.savedProgress(for: currentURLString ?? ""), saved > 5 {
@@ -85,7 +87,7 @@ final class PlayerViewModel: ObservableObject {
                     toleranceBefore: .zero, toleranceAfter: .zero)
         captions?.reset()
         if let currentAsset {
-            captions?.startPrefetch(asset: currentAsset, from: target)
+            captions?.startPrefetch(asset: currentAsset, from: target, headers: currentHeaders)
         }
     }
 
