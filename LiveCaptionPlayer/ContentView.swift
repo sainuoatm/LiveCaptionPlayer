@@ -77,6 +77,8 @@ struct ContentView: View {
     @State private var modelToDelete: WhisperModel?
     @State private var modelNotice: String?
     @State private var showMiniPlayer = false
+    @State private var videoRotation = 0 // 0/90/180/270，仅旋转视频层
+    @State private var videoMirrored = false
     @State private var miniOffset = CGSize.zero
     @State private var miniDragStart = CGSize.zero
 
@@ -113,9 +115,10 @@ struct ContentView: View {
                 .tabItem { Label("浏览器", systemImage: "safari.fill") }
                 .tag(1)
             EmbyTabView { url, headers in
-                selectedTab = 0
+                // 统一全屏直开：不跳 Tab，退出停留在 Emby 页
                 urlText = url
                 play(url, headers: headers)
+                showFullscreen = true
             }
                 .tabItem { Label("Emby", systemImage: "server.rack") }
                 .tag(2)
@@ -126,7 +129,8 @@ struct ContentView: View {
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
                 .tag(4)
         }
-        .tint(.indigo)
+        .tint(SublyTheme.accent)
+        .background(SublyTheme.canvas)
         .onChange(of: settingsSignature) { _, _ in applySettings() }
         .sheet(item: $shareItem) { item in ShareSheet(items: [item.url]) }
         .onChange(of: updateChecker.shareFileURL) { _, url in
@@ -147,6 +151,7 @@ struct ContentView: View {
         }
         }
         .animation(.easeInOut(duration: 0.25), value: showMiniPlayer)
+        .fullScreenCover(isPresented: $showFullscreen) { fullscreenView }
     }
 
     /// 悬浮小窗播放器：浏览器嗅探视频直接小窗播放，可拖动，
@@ -174,7 +179,6 @@ struct ContentView: View {
                     Spacer()
                     Button {
                         showMiniPlayer = false
-                        selectedTab = 0
                         showFullscreen = true
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -195,7 +199,7 @@ struct ContentView: View {
             .shadow(radius: 10)
             .onTapGesture {
                 showMiniPlayer = false
-                selectedTab = 0
+                showFullscreen = true
             }
             .gesture(
                 DragGesture(minimumDistance: 8)
@@ -358,15 +362,14 @@ struct ContentView: View {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
             }
-            .fullScreenCover(isPresented: $showFullscreen) { fullscreenView }
             .onAppear {
                 vm.captions = captions
                 captions.videoTimeProvider = { [weak vm] in vm?.currentTime ?? 0 }
                 browser.onPlayVideo = { url, headers in
                     showMiniPlayer = false
-                    selectedTab = 0
                     urlText = url
                     play(url, headers: headers)
+                    showFullscreen = true
                 }
                 browser.onFloatVideo = { url, headers in
                     urlText = url
@@ -375,7 +378,6 @@ struct ContentView: View {
                 }
                 browser.onFullscreenVideo = { url, headers in
                     showMiniPlayer = false
-                    selectedTab = 0
                     urlText = url
                     play(url, headers: headers)
                     showFullscreen = true
@@ -392,8 +394,16 @@ struct ContentView: View {
     @ViewBuilder
     private func videoArea(fullscreen: Bool) -> some View {
         ZStack(alignment: position == .bottom ? .bottom : .top) {
-            PlayerLayerView(player: vm.player) { layer in
-                vm.registerPlayerLayer(layer)
+            GeometryReader { geo in
+                PlayerLayerView(player: vm.player) { layer in
+                    vm.registerPlayerLayer(layer)
+                }
+                .frame(width: videoRotation % 180 == 0 ? geo.size.width : geo.size.height,
+                       height: videoRotation % 180 == 0 ? geo.size.height : geo.size.width)
+                .rotationEffect(.degrees(Double(videoRotation)))
+                .scaleEffect(x: videoMirrored ? -1 : 1, y: 1)
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
             }
             PlayerGestureOverlay(
                 onSingleTap: {
@@ -542,6 +552,21 @@ struct ContentView: View {
                     }
                     if controlsVisible, !locked {
                         captionQuickMenu
+                        Button {
+                            videoRotation = (videoRotation + 90) % 360
+                            showHUD(icon: "rotate.right", text: "画面旋转 \(videoRotation)°")
+                            pokeControls()
+                        } label: { Image(systemName: "rotate.right") }
+                        .accessibilityLabel("画面旋转 90°")
+                        Button {
+                            videoMirrored.toggle()
+                            showHUD(icon: "arrow.left.and.right.righttriangle.left.righttriangle.right",
+                                    text: videoMirrored ? "镜像开" : "镜像关")
+                            pokeControls()
+                        } label: {
+                            Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                        }
+                        .accessibilityLabel("水平镜像")
                         Button { vm.togglePictureInPicture() } label: {
                             Image(systemName: "pip.enter")
                         }
@@ -878,7 +903,7 @@ struct ContentView: View {
                             urlText = item; play(item)
                         } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: "play.circle.fill").foregroundStyle(.indigo)
+                                Image(systemName: "play.circle.fill").foregroundStyle(SublyTheme.accent)
                                 Text(item).lineLimit(1).font(.footnote)
                                     .foregroundStyle(.primary)
                             }
@@ -1084,14 +1109,14 @@ struct ContentView: View {
                         NavigationLink {
                             DirectoryView(title: root.name, directory: root.url,
                                           onPlay: { url in
-                                              selectedTab = 0
                                               play(url.absoluteString)
+                                              showFullscreen = true
                                           },
                                           onShare: { shareItem = ShareItem(url: $0) })
                         } label: {
                             HStack {
                                 Image(systemName: "folder.fill")
-                                    .foregroundStyle(.indigo)
+                                    .foregroundStyle(SublyTheme.accent)
                                 Text(root.name)
                                 Spacer()
                                 DirSizeText(url: root.url)
@@ -1138,7 +1163,7 @@ struct ContentView: View {
                 Section {
                     HStack(spacing: 12) {
                         Image(systemName: "captions.bubble.fill")
-                            .font(.title).foregroundStyle(.indigo)
+                            .font(.title).foregroundStyle(SublyTheme.accent)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Subly").font(.headline)
                             Text("实时字幕播放器 · \(appVersion)")
@@ -1151,7 +1176,7 @@ struct ContentView: View {
                         }
                     }
                     HStack(spacing: 8) {
-                        Image(systemName: "cpu").foregroundStyle(.indigo)
+                        Image(systemName: "cpu").foregroundStyle(SublyTheme.accent)
                         Text("当前模型").foregroundStyle(.secondary)
                         Spacer()
                         Text((WhisperModel(rawValue: modelRaw) ?? .small).label)

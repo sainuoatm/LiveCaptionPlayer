@@ -280,7 +280,7 @@ struct BrowserTabView: View {
                             Text("\(tab.candidates.count)")
                                 .font(.caption2.bold()).foregroundStyle(.white)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Color.indigo, in: Capsule())
+                                .background(SublyTheme.accent, in: Capsule())
                         }
                         Button { vm.close(tab.id) } label: {
                             Image(systemName: "xmark").font(.caption2.bold())
@@ -288,11 +288,11 @@ struct BrowserTabView: View {
                     }
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(tab.id == vm.activeId
-                                ? Color.indigo.opacity(0.18)
+                                ? SublyTheme.accent.opacity(0.18)
                                 : Color.secondary.opacity(0.10),
                                 in: RoundedRectangle(cornerRadius: 9))
                     .overlay(RoundedRectangle(cornerRadius: 9)
-                        .stroke(tab.id == vm.activeId ? Color.indigo : .clear, lineWidth: 1))
+                        .stroke(tab.id == vm.activeId ? SublyTheme.accent : .clear, lineWidth: 1))
                     .onTapGesture { vm.select(tab.id) }
                 }
                 Button { vm.newTab() } label: {
@@ -375,7 +375,7 @@ struct BrowserTabView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
                                 Image(systemName: video.isHLS ? "antenna.radiowaves.left.and.right" : "film")
-                                    .foregroundStyle(.indigo)
+                                    .foregroundStyle(SublyTheme.accent)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(video.displayName).font(.footnote).lineLimit(2).truncationMode(.middle)
                                     Text(video.url).font(.caption2)
