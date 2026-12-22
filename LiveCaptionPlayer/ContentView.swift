@@ -59,6 +59,7 @@ struct ContentView: View {
     @State private var refTranslatedURL = ReferenceSubtitles.artplayerTranslatedURL
     @State private var copiedLog = false
     @State private var showFullscreen = false
+    @State private var fullscreenLandscape = true
     @State private var scrubbing = false
     @State private var scrubValue = 0.0
     @State private var controlsVisible = true
@@ -612,6 +613,16 @@ struct ContentView: View {
                 HStack {
                     Spacer()
                     captionQuickMenu.foregroundStyle(.white)
+                    Button {
+                        fullscreenLandscape.toggle()
+                        OrientationController.set(fullscreenLandscape ? .landscape : .portrait)
+                        showHUD(icon: "rectangle.portrait.rotate",
+                                text: fullscreenLandscape ? "横屏" : "竖屏")
+                        pokeControls()
+                    } label: {
+                        Image(systemName: "rectangle.portrait.rotate").font(.title3)
+                    }.foregroundStyle(.white)
+                    .accessibilityLabel("切换横竖屏")
                     Button { showFullscreen = false } label: {
                         Image(systemName: "xmark.circle.fill").font(.title2)
                     }.foregroundStyle(.white)
@@ -620,14 +631,11 @@ struct ContentView: View {
                 Spacer()
             }
         }
-        .onAppear { requestOrientation(.landscapeRight) }
-        .onDisappear { requestOrientation(.portrait) }
-    }
-
-    private func requestOrientation(_ orientation: UIInterfaceOrientation) {
-        guard let scene = UIApplication.shared.connectedScenes
-            .first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientation == .portrait ? .portrait : .landscape))
+        .onAppear {
+            fullscreenLandscape = true
+            OrientationController.set(.landscape)
+        }
+        .onDisappear { OrientationController.set(.portrait) }
     }
 
     // MARK: - 控制条
