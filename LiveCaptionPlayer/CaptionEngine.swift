@@ -247,6 +247,18 @@ final class CaptionEngine: ObservableObject {
     private var haasLiveStartVideoTime: Double = 0
     private var haasCommittedCount = 0
     private var haasFedSamples = 0
+    /// HaasTranscriber 非线程安全：预识别段与实时会话共用同一实例，
+    /// 用门闩串行化，防并发 step 互相踩（关预识别瞬间在途段仍在跑）
+    private var haasBusy = false
+    private func acquireHaas() async {
+        while haasBusy { try? await Task.sleep(nanoseconds: 50_000_000) }
+        haasBusy = true
+    }
+    /// 最近一次 tap PCM 到达墙钟（HLS 无 tap 时靠它判断要不要分片喂实时）
+    private var lastTapPCMWall: Date?
+    /// HLS 分片喂实时任务（预识别关 + tap 无 PCM 时跟随播放位置喂音频）
+    private var hlsRealtimeTask: Task<Void, Never>?
+    private var hlsFedUntil: Double?
     /// 流式暂定文本（draft，未定稿，不翻译，定稿后走正常上屏+翻译）
     @Published private(set) var streamDraft = ""
     private var streamDraftExpiry: Task<Void, Never>?
@@ -1131,6 +1143,7 @@ final class CaptionEngine: ObservableObject {
     }
 
     private func enqueue(_ samples: [Float]) {
+        lastTapPCMWall = Date()
         if receivedSamples == 0 {
             logCapture(key: "pcm-first",
                        message: "[音频捕获正常：已收到 PCM 采样，实时识别工作]")
@@ -1152,8 +1165,38 @@ final class CaptionEngine: ObservableObject {
         lock.unlock()
     }
 
+    /// 分片管线喂实时：带明确视频时间入缓冲（与 tap 同一缓冲/管线）。
+    /// 不连续（seek）时清缓冲与流式会话，从新位置重建。
+    private func enqueueSegmentAudio(_ samples: [Float], startVideoTime: Double) {
+        lock.lock()
+        let expected = bufferStartVideoTime.map {
+            $0 + Double(buffer.count) / Double(sampleRate)
+        }
+        if let expected, abs(expected - startVideoTime) > 1.0 {
+            buffer.removeAll()
+            bufferStartVideoTime = startVideoTime
+            lock.unlock()
+            resetHaasLive()
+            haasFedSamples = 0
+            lock.lock()
+        } else if buffer.isEmpty {
+            bufferStartVideoTime = startVideoTime
+        }
+        buffer.append(contentsOf: samples)
+        if buffer.count > sampleRate * 30 {
+            let drop = buffer.count - sampleRate * 30
+            buffer.removeFirst(drop)
+            if let start = bufferStartVideoTime {
+                bufferStartVideoTime = start + Double(drop) / Double(sampleRate)
+            }
+        }
+        lock.unlock()
+    }
+
     func reset() {
         receivedSamples = 0
+        lastTapPCMWall = nil
+        hlsFedUntil = nil
         lock.lock(); buffer.removeAll(); lock.unlock()
         bufferStartVideoTime = nil
         lastRealtimeText = nil
@@ -2189,11 +2232,74 @@ final class CaptionEngine: ObservableObject {
         return trimmed
     }
 
+    /// 预识别关且 tap 无 PCM（加密 HLS 常见：音频轨不暴露给 tap）时，
+    /// 实时管线没有音频源 = 永远没字幕。此时用 HLS 分片管线跟随播放
+    /// 位置喂音频（领先约 2 秒），draft/commit 照常走实时上屏。
+    private func maybeStartHLSRealtimeFeeder() {
+        guard hlsRealtimeTask == nil, !prefetchEnabled, enabled,
+              hlsSource != nil, isReady else { return }
+        if let last = lastTapPCMWall, Date().timeIntervalSince(last) < 3 {
+            return  // tap 有 PCM，不需要分片喂
+        }
+        hlsRealtimeTask = Task { [weak self] in
+            defer { self?.hlsRealtimeTask = nil }
+            guard let self else { return }
+            self.addSystemLog(
+                key: "hls-realtime-feed-\(Int(Date().timeIntervalSince1970))",
+                message: "[实时音频源：tap 无 PCM，改用 HLS 分片管线跟随播放位置喂实时识别]")
+            var lastPlayhead = -1.0
+            var stallTicks = 0
+            while !Task.isCancelled, !self.prefetchEnabled, self.enabled,
+                  let source = self.hlsSource {
+                if let last = self.lastTapPCMWall,
+                   Date().timeIntervalSince(last) < 3 { return }
+                let playhead = self.videoTimeProvider()
+                if abs(playhead - lastPlayhead) < 0.05 {
+                    stallTicks += 1
+                } else {
+                    stallTicks = 0
+                    lastPlayhead = playhead
+                }
+                // 暂停（播放位置不动）就不喂，避免把后面的音频提前识别完
+                if stallTicks > 4 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+                var from = self.hlsFedUntil ?? playhead
+                if from < playhead - 2 || from > playhead + 6 {
+                    from = playhead  // seek/落后太多：从当前播放处重喂
+                }
+                let target = playhead + 2
+                if from >= target {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    continue
+                }
+                let to = min(from + 4, target + 2)
+                do {
+                    let samples = try await source.fetchSamples(from: from, to: to)
+                    guard !samples.isEmpty else {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        continue
+                    }
+                    self.enqueueSegmentAudio(samples, startVideoTime: from)
+                    self.hlsFedUntil = from + Double(samples.count) / Double(self.sampleRate)
+                    self.hlsPipelineActive = true
+                } catch {
+                    self.addSystemLog(
+                        key: "hls-realtime-feed-fail-\(Int(Date().timeIntervalSince1970 / 30))",
+                        message: "[HLS 分片喂实时失败：\(error)，稍后重试]")
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+            }
+        }
+    }
+
     private func startWorkerIfNeeded() {
         guard worker == nil else { return }
         worker = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
+                self.maybeStartHLSRealtimeFeeder()
                 if !self.showFromTimeline() {
                     self.flushPending()
                     await self.processOnce()
@@ -2342,6 +2448,8 @@ final class CaptionEngine: ObservableObject {
             let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 }
                            / Float(max(chunk.count, 1)))
             guard rms > 0.005 else { return nil }
+            await acquireHaas()
+            defer { haasBusy = false }
             let start = Date()
             do {
                 let live = try LiveSession(transcriber: haas, method: .stream,
@@ -2357,7 +2465,7 @@ final class CaptionEngine: ObservableObject {
                 }
                 _ = try await live.flush()
                 let infer = Date().timeIntervalSince(start)
-                // phrases 常整段一句：按句末标点拆句，时间按字数比例分配
+                // phrases 常整段一句：拆句 + 时间分配（与实时共用）
                 var segments: [SegmentResult] = live.phrases.flatMap { phrase in
                     var text = (hallucinationFilter
                                 ? Self.stripHallucination(phrase.text)
@@ -2365,25 +2473,8 @@ final class CaptionEngine: ObservableObject {
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     text = Self.stripInternalRepeat(text)
                     guard !text.isEmpty else { return [SegmentResult]() }
-                    let start = phrase.startSeconds
-                    let end = max(phrase.endSeconds, start)
-                    var parts: [String] = []
-                    var cur = ""
-                    for ch in text {
-                        cur.append(ch)
-                        if "。！？!?".contains(ch) { parts.append(cur); cur = "" }
-                    }
-                    if !cur.trimmingCharacters(in: .whitespaces).isEmpty { parts.append(cur) }
-                    if parts.count <= 1 {
-                        return [SegmentResult(text: text, start: start, end: end)]
-                    }
-                    let total = Double(parts.reduce(0) { $0 + $1.count })
-                    var t = start
-                    return parts.map { part in
-                        let dur = (end - start) * Double(part.count) / total
-                        defer { t += dur }
-                        return SegmentResult(text: part, start: t, end: t + dur)
-                    }
+                    return Self.splitPhrase(text: text, start: phrase.startSeconds,
+                                            end: max(phrase.endSeconds, phrase.startSeconds))
                 }
                 if segments.isEmpty {
                     let whole = Self.stripHallucination(live.text)
@@ -2548,6 +2639,73 @@ final class CaptionEngine: ObservableObject {
     }
 
 
+    /// 整段一句拆成多句并分配时间：句末标点断句，过长句在读点
+    /// （、）处再断；时长按字数加权（标点停顿加权），每句最短
+    /// 0.9 秒、超限部分从长句回收，保证总时长不超 phrase 范围，
+    /// 上屏节奏接近真实说话停顿而非整段一句挂 10 秒。
+    static func splitPhrase(text: String, start: Double, end: Double)
+        -> [SegmentResult] {
+        var parts: [String] = []
+        var cur = ""
+        for ch in text {
+            cur.append(ch)
+            if "。！？!?…".contains(ch) { parts.append(cur); cur = "" }
+        }
+        if !cur.trimmingCharacters(in: .whitespaces).isEmpty { parts.append(cur) }
+        // 过长单句在读点处拆（保留读点），避免一行挂太久读不完
+        parts = parts.flatMap { part -> [String] in
+            guard part.count > 24 else { return [part] }
+            var out: [String] = []
+            var c = ""
+            for ch in part {
+                c.append(ch)
+                if (ch == "、" || ch == "，") && c.count >= 10 {
+                    out.append(c); c = ""
+                }
+            }
+            if !c.isEmpty {
+                if out.isEmpty || c.count >= 6 { out.append(c) }
+                else { out[out.count - 1] += c }
+            }
+            return out
+        }
+        let span = max(end - start, 0)
+        guard parts.count > 1, span > 0 else {
+            return [SegmentResult(text: text, start: start, end: end)]
+        }
+        // 权重 = 字数 + 句末停顿 3 字当量；最短 0.9s 后按比例回收
+        let weights = parts.map { part -> Double in
+            Double(part.count) + (hasSentenceFinalPunctuation(part) ? 3 : 1)
+        }
+        let totalWeight = weights.reduce(0, +)
+        var durations = weights.map { span * $0 / totalWeight }
+        let minDur = min(0.9, span / Double(parts.count))
+        var deficit = 0.0
+        for i in durations.indices where durations[i] < minDur {
+            deficit += minDur - durations[i]
+            durations[i] = minDur
+        }
+        if deficit > 0 {
+            let donors = durations.indices.filter { durations[$0] > minDur }
+            let donorTotal = donors.reduce(0) { $0 + durations[$1] - minDur }
+            if donorTotal > 0 {
+                for i in donors {
+                    durations[i] -= deficit * (durations[i] - minDur) / donorTotal
+                }
+            }
+        }
+        var result: [SegmentResult] = []
+        var t = start
+        for (part, dur) in zip(parts, durations) {
+            result.append(SegmentResult(text: part, start: t, end: min(t + dur, end)))
+            t += dur
+        }
+        if !result.isEmpty {
+            result[result.count - 1].end = end
+        }
+        return result
+    }
+
     /// Haas 流式实时路径：持久 LiveSession 增量喂 PCM（约 0.8s 延迟），
     /// committed phrases 走正常待显示队列+翻译；openText 为 draft 暂定文本，
     /// 只作小字预览不上翻译管线，定稿后由 committed 句替换。
@@ -2556,11 +2714,27 @@ final class CaptionEngine: ObservableObject {
         lock.lock()
         // 攒够约 0.25s 再喂，减少 step 调用；缓冲上限已在 enqueue 控制
         guard buffer.count >= sampleRate / 4 else { lock.unlock(); return }
-        let samples = buffer
-        let startTime = bufferStartVideoTime ?? videoTimeProvider()
+        var samples = buffer
+        var startTime = bufferStartVideoTime ?? videoTimeProvider()
         buffer.removeAll()
         bufferStartVideoTime = startTime + Double(samples.count) / Double(sampleRate)
         lock.unlock()
+        // 积压丢弃：预识别开着时 worker 不跑实时、缓冲攒到 30s，
+        // 关掉预识别后整段喂入只会识别出过期字幕被队列丢弃、长时间
+        // 没字幕。落后播放位置 >6s 就只留最后约 4s 并重建会话。
+        let playhead = videoTimeProvider()
+        let audioEnd = startTime + Double(samples.count) / Double(sampleRate)
+        if audioEnd < playhead - 6 || samples.count > sampleRate * 8 {
+            let keep = min(samples.count, sampleRate * 4)
+            let drop = samples.count - keep
+            if drop > 0 {
+                samples = Array(samples.suffix(keep))
+                startTime += Double(drop) / Double(sampleRate)
+                resetHaasLive()
+                haasFedSamples = 0
+                logRawTranscribe("Haas流式实时积压丢弃 \(String(format: "%.1f", Double(drop) / Double(sampleRate)))s 过期音频，从 \(String(format: "%.1f", startTime))s 继续", force: true)
+            }
+        }
         // seek 跳变（喂入位置与会话预期差 >2s）：重建会话防时间轴错位
         if haasLive != nil,
            abs(startTime - (haasLiveStartVideoTime
@@ -2570,8 +2744,13 @@ final class CaptionEngine: ObservableObject {
         }
         if haasLive == nil {
             do {
-                haasLive = try LiveSession(transcriber: haas, method: .stream,
-                                           mode: "verbatim")
+                // 短 phrase：停顿 0.6s 或最长 8s 就定稿（默认 1s/30s，
+                // 连续对白+BGM 时几十秒不定稿、只有 draft 没正式字幕）
+                haasLive = try LiveSession(
+                    transcriber: haas, method: .stream, mode: "verbatim",
+                    phrases: PhraseConfig(pauseSeconds: 0.6, maxSeconds: 8,
+                                          cutSearchSeconds: 0))
+                logRawTranscribe("Haas流式实时会话已创建 @\(String(format: "%.1f", startTime))s", force: true)
                 haasLiveStartVideoTime = startTime
                 haasFedSamples = 0
                 haasCommittedCount = 0
@@ -2581,19 +2760,22 @@ final class CaptionEngine: ObservableObject {
             }
         }
         guard let live = haasLive else { return }
+        await acquireHaas()
         let inferStart = Date()
         do {
             try live.push(samples)
             haasFedSamples += samples.count
             while try await live.step() {}
         } catch {
+            haasBusy = false
             logRawTranscribe("Haas流式 step 抛错：\(error)", force: true)
             resetHaasLive()
             haasFedSamples = 0
             return
         }
+        haasBusy = false
         let infer = Date().timeIntervalSince(inferStart)
-        // 新定稿句入队
+        // 新定稿句入队（整段一句先拆句，时间按停顿加权分配）
         let hadNewCommit = haasCommittedCount < live.phrases.count
         while haasCommittedCount < live.phrases.count {
             let phrase = live.phrases[haasCommittedCount]
@@ -2604,26 +2786,32 @@ final class CaptionEngine: ObservableObject {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             text = Self.stripInternalRepeat(text)
             guard !text.isEmpty else { continue }
-            let sentenceStart = haasLiveStartVideoTime + phrase.startSeconds
-            let sentenceEnd = haasLiveStartVideoTime
+            let phraseStart = haasLiveStartVideoTime + phrase.startSeconds
+            let phraseEnd = haasLiveStartVideoTime
                 + max(phrase.endSeconds, phrase.startSeconds)
             if let accepted = lastRealtimeAccepted,
-               sentenceStart - accepted.start <= 15,
+               phraseStart - accepted.start <= 15,
                Self.isRepeatLoop(accepted.text, text) { continue }
             lastRealtimeText = text
-            lastRealtimeAccepted = (text, sentenceStart)
-            let line = CaptionLine(original: text, translated: nil,
-                                   videoTime: sentenceStart,
-                                   endTime: sentenceEnd,
-                                   inferSeconds: infer)
-            pending.append((line,
-                            Date().addingTimeInterval(max(displayDelay, 0)),
-                            Date()))
-            addDebug(DebugEntry(id: line.id, videoTime: sentenceStart,
-                                original: text, translated: nil,
-                                inferSeconds: infer, contextUsed: false,
-                                sentenceEnd: sentenceEnd,
-                                windowStart: haasLiveStartVideoTime))
+            lastRealtimeAccepted = (text, phraseStart)
+            logRawTranscribe("Haas流式实时定稿「\(String(text.prefix(40)))」@\(String(format: "%.1f", phraseStart))-\(String(format: "%.1f", phraseEnd))s")
+            for seg in Self.splitPhrase(text: text, start: phraseStart, end: phraseEnd) {
+                let line = CaptionLine(original: seg.text, translated: nil,
+                                       videoTime: seg.start,
+                                       endTime: seg.end,
+                                       inferSeconds: infer)
+                // 分片喂实时领先播放约 2s：按句首视频时间定时上屏，
+                // 不提前剧透；tap 实时句首已过则立即上屏
+                let ahead = seg.start - videoTimeProvider()
+                let release = Date().addingTimeInterval(
+                    max(displayDelay, 0) + min(max(ahead, 0), 4))
+                pending.append((line, release, Date()))
+                addDebug(DebugEntry(id: line.id, videoTime: seg.start,
+                                    original: seg.text, translated: nil,
+                                    inferSeconds: infer, contextUsed: false,
+                                    sentenceEnd: seg.end,
+                                    windowStart: haasLiveStartVideoTime))
+            }
         }
         // draft 预览（未定稿部分）
         var draft = live.openText.trimmingCharacters(in: .whitespacesAndNewlines)
