@@ -3,6 +3,7 @@ import Compression
 import Foundation
 import WhisperKit
 import SherpaOnnx
+import HaasCoreML
 
 enum CaptionLanguage: String, CaseIterable, Identifiable {
     case japanese = "日语（译中文）", auto = "自动", chinese = "中文", english = "英文"
@@ -117,6 +118,9 @@ enum WhisperModel: String, CaseIterable, Identifiable {
     case reazon = "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01"
     /// Haas-ja-v1.5 日语（sherpa-onnx 社区 int8 版，CER 5.11% 开源最准，约908MB）
     case haas = "sherpa-onnx-haas-ja-v1.5-int8"
+    /// Haas-ja-v1.5 官方 CoreML int8 流式版（third-intelligence，约684MB，
+    /// LiveSession 原生流式 0.8s 延迟，与 sherpa 版并存对比）
+    case haasStream = "haas-ja-v1.5-coreml-int8"
     var id: String { rawValue }
     var shortName: String {
         switch self {
@@ -129,7 +133,8 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .qwen3: return "Qwen3-ASR"
         case .senseVoice: return "SenseVoice"
         case .reazon: return "ReazonSpeech"
-        case .haas: return "Haas-ja-v1.5"
+        case .haas: return "Haas-ja-v1.5(sherpa)"
+        case .haasStream: return "Haas流式"
         }
     }
     /// 已知约总大小（MB），下载回调不给字节数时估算进度显示
@@ -145,6 +150,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .senseVoice: return 240
         case .reazon: return 177
         case .haas: return 908
+        case .haasStream: return 717
         }
     }
     var label: String {
@@ -158,7 +164,8 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .qwen3: return "Qwen3-ASR 0.6B（多语言，约990MB）"
         case .senseVoice: return "SenseVoice-Small（中日韩英粤，快，约240MB）"
         case .reazon: return "ReazonSpeech Zipformer（日语，快，约177MB）"
-        case .haas: return "Haas-ja-v1.5（日语，最准，约908MB）"
+        case .haas: return "Haas-ja-v1.5 sherpa版（日语，最准，约908MB）"
+        case .haasStream: return "Haas-ja-v1.5 流式版（日语，最准，约684MB）"
         }
     }
     /// 模型管理紧凑行小字说明（大小由状态行合并显示）
@@ -173,13 +180,18 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .qwen3: return "0.6B · 多语言"
         case .senseVoice: return "中日韩英粤 · 快"
         case .reazon: return "Zipformer · 日语 · 快"
-        case .haas: return "日语 · 最准 · int8"
+        case .haas: return "日语 · 最准 · sherpa int8"
+        case .haasStream: return "日语 · 最准 · CoreML流式"
         }
     }
     /// kotoba 系（原版/量化版）：固定日语、关 prompt、withoutTimestamps
     var isKotoba: Bool { self == .kotoba || self == .kotobaQuantized }
     /// sherpa-onnx 引擎模型（与 WhisperKit 二选一）
     var isSherpa: Bool { self == .qwen3 || self == .senseVoice || self == .reazon || self == .haas }
+    /// 官方 CoreML 流式引擎
+    var isHaasStream: Bool { self == .haasStream }
+    /// 手动逐文件下载（自定义仓库）
+    var isManualDownload: Bool { isKotoba || isSherpa || isHaasStream }
 }
 
 enum DownloadEndpoint: String, CaseIterable, Identifiable {
@@ -216,8 +228,10 @@ final class CaptionEngine: ObservableObject {
         switch modelState {
         case .idle: return "模型未下载"
         case .downloading(_, let f, _, _): return "正在下载模型 \(Int(f * 100))%…"
-        case .loading(let m, let local):
-            return local ? "正在加载 \(m.shortName)…" : "正在加载 \(m.shortName)…"
+        case .loading(let m, _):
+            return m.isHaasStream
+                ? "正在加载 Haas流式…（首次需编译神经引擎，约30-80秒，请稍候）"
+                : "正在加载 \(m.shortName)…"
         case .ready: return "模型就绪"
         case .failed(let m, _): return m
         }
@@ -226,10 +240,20 @@ final class CaptionEngine: ObservableObject {
     private var whisper: WhisperKit?
     /// Qwen3-ASR 的 sherpa-onnx 识别器（与 whisper 二选一）
     private var sherpa: SherpaOnnxOfflineRecognizer?
+    /// Haas 官方 CoreML 流式识别器（与 whisper/sherpa 三选一）
+    private var haas: HaasTranscriber?
+    /// 实时流式会话（持久，seek/换视频/切模型时重建）
+    private var haasLive: LiveSession?
+    private var haasLiveStartVideoTime: Double = 0
+    private var haasCommittedCount = 0
+    private var haasFedSamples = 0
+    /// 流式暂定文本（draft，未定稿，不翻译，定稿后走正常上屏+翻译）
+    @Published private(set) var streamDraft = ""
     private var loadedModel: WhisperModel?
     /// 最近一个已加载模型的实例缓存：切回时秒切（内存只保留一个旧的）
     private var cachedWhisper: (model: WhisperModel, kit: WhisperKit)?
     private var cachedSherpa: (model: WhisperModel, rec: SherpaOnnxOfflineRecognizer)?
+    private var cachedHaas: HaasTranscriber?
     private var buffer: [Float] = []
     private let lock = NSLock()
     private var worker: Task<Void, Never>?
@@ -325,7 +349,7 @@ final class CaptionEngine: ObservableObject {
     var effectiveWindowSeconds: Double {
         if windowManuallySet { return min(max(windowSeconds, 2), 10) }
         if isSlowModel { return 10 }
-        if loadedModel == .senseVoice || loadedModel == .reazon || loadedModel == .haas { return 6 }
+        if loadedModel == .senseVoice || loadedModel == .reazon || loadedModel == .haas || loadedModel == .haasStream { return 6 }
         return min(max(windowSeconds, 2), 10)
     }
     var isSlowModel: Bool { loadedModel == .kotoba || loadedModel == .qwen3 }
@@ -383,7 +407,7 @@ final class CaptionEngine: ObservableObject {
     func loadModel(_ model: WhisperModel, endpoint: DownloadEndpoint = .mirror, force: Bool = false) async {
         if case .downloading = modelState { return }
         if case .loading = modelState { return }
-        guard force || loadedModel != model || (whisper == nil && sherpa == nil) else { return }
+        guard force || loadedModel != model || (whisper == nil && sherpa == nil && haas == nil) else { return }
         let switchStart = Date()
         func logSwitch(_ how: String) {
             let ms = Int(Date().timeIntervalSince(switchStart) * 1000)
@@ -394,14 +418,22 @@ final class CaptionEngine: ObservableObject {
         if !force {
             if let c = cachedWhisper, c.model == model {
                 if let cur = loadedModel, let w = whisper { cachedWhisper = (cur, w) }
-                whisper = c.kit; sherpa = nil; loadedModel = model
+                whisper = c.kit; sherpa = nil; haas = nil; resetHaasLive(); loadedModel = model
                 activeModel = model; modelState = .ready
                 logEnvironmentChange(); logSwitch("缓存命中")
                 startWorkerIfNeeded(); return
             }
             if let c = cachedSherpa, c.model == model {
                 if let cur = loadedModel, let r = sherpa { cachedSherpa = (cur, r) }
-                sherpa = c.rec; whisper = nil; loadedModel = model
+                sherpa = c.rec; whisper = nil; haas = nil; resetHaasLive()
+                loadedModel = model
+                activeModel = model; modelState = .ready
+                logEnvironmentChange(); logSwitch("缓存命中")
+                startWorkerIfNeeded(); return
+            }
+            if model.isHaasStream, let c = cachedHaas {
+                haas = c; whisper = nil; sherpa = nil; resetHaasLive()
+                loadedModel = model
                 activeModel = model; modelState = .ready
                 logEnvironmentChange(); logSwitch("缓存命中")
                 startWorkerIfNeeded(); return
@@ -420,6 +452,8 @@ final class CaptionEngine: ObservableObject {
             if model.isSherpa {
                 if await loadSherpa(model, folder: local) { return }
                 // 加载失败落到下面重新下载
+            } else if model.isHaasStream {
+                if await loadHaas(folder: local) { return }
             } else {
             if model.isKotoba { Self.sanitizeKotobaConfig(folder: local) }
             do {
@@ -436,7 +470,7 @@ final class CaptionEngine: ObservableObject {
                     cachedWhisper = (cur, w)
                 }
                 whisper = kit
-                sherpa = nil
+                sherpa = nil; haas = nil; resetHaasLive()
                 loadedModel = model
                 logEnvironmentChange()
                 activeModel = model
@@ -467,6 +501,12 @@ final class CaptionEngine: ObservableObject {
                                   detail: "sherpa recognizer create failed")
             return
         }
+        if model.isHaasStream {
+            if await loadHaas(folder: folder) { return }
+            modelState = .failed(message: "Haas流式 加载失败，请重试",
+                                  detail: "HaasCoreML load failed")
+            return
+        }
         if model.isKotoba { Self.sanitizeKotobaConfig(folder: folder) }
         do {
             let kit = try await Task.detached(priority: .userInitiated) {
@@ -482,7 +522,7 @@ final class CaptionEngine: ObservableObject {
                 cachedWhisper = (cur, w)
             }
             whisper = kit
-            sherpa = nil
+            sherpa = nil; haas = nil; resetHaasLive()
             loadedModel = model
                 logEnvironmentChange()
             activeModel = model
@@ -497,6 +537,41 @@ final class CaptionEngine: ObservableObject {
         }
     }
 
+
+    private func resetHaasLive() {
+        haasLive = nil
+        haasCommittedCount = 0
+        streamDraft = ""
+    }
+
+    /// 加载 Haas 官方 CoreML 流式模型（int8，神经引擎）。
+    /// 首次加载 ANE 编译约 30-80 秒，prepare(streaming:) 在加载期完成，
+    /// 状态文案已提示；之后走编译缓存约 1-3 秒。
+    private func loadHaas(folder: URL) async -> Bool {
+        let start = Date()
+        do {
+            let asr = try await HaasTranscriber.load(
+                directory: folder, computeUnits: .cpuAndNeuralEngine)
+            try await asr.prepare(streaming: true)
+            if let cur = haas { cachedHaas = cur }
+            haas = asr
+            whisper = nil; sherpa = nil
+            resetHaasLive()
+            loadedModel = .haasStream
+            logEnvironmentChange()
+            activeModel = .haasStream
+            modelState = .ready
+            refreshModelSizes()
+            addSystemLog(key: "haas-load-\(Int(start.timeIntervalSince1970))",
+                         message: "[Haas流式加载完成，耗时 \(String(format: "%.1f", Date().timeIntervalSince(start)))s，流式支持=\(asr.supportsStreaming)]")
+            startWorkerIfNeeded()
+            return true
+        } catch {
+            addSystemLog(key: "haas-load-fail-\(Int(start.timeIntervalSince1970))",
+                         message: "[Haas流式加载失败：\(error)]")
+            return false
+        }
+    }
 
     /// 创建 sherpa-onnx 识别器（Qwen3/SenseVoice/ReazonSpeech，CPU 4 线程）。
     /// SenseVoice 语言按当前设置锁定（日语模式锁 ja，自动则留空自检）。
@@ -565,7 +640,7 @@ final class CaptionEngine: ObservableObject {
             cachedSherpa = (cur, r)
         }
         sherpa = recognizer
-        whisper = nil
+        whisper = nil; haas = nil; resetHaasLive()
         loadedModel = model
                 logEnvironmentChange()
         activeModel = model
@@ -587,7 +662,7 @@ final class CaptionEngine: ObservableObject {
         let wasReady = isReady
         modelState = .downloading(model: model, fraction: 0, downloaded: 0, total: 0)
         // kotoba/Qwen3 在自定义仓库，WhisperKit.download 只下官方仓库，手动逐文件下载
-        if model.isKotoba || model.isSherpa {
+        if model.isManualDownload {
             let folder = await downloadManual(model, endpoint: endpoint)
             if folder != nil { refreshModelSizes() }
             modelState = folder != nil ? (wasReady ? .ready : .idle)
@@ -693,6 +768,24 @@ final class CaptionEngine: ObservableObject {
                 ("joiner-epoch-99-avg-1.onnx", 10720115),
                 ("tokens.txt", 45754),
             ].map { (rRepo, $0.0, Int64($0.1), $0.0) }
+        }
+        if model == .haasStream {
+            let cRepo = "third-intelligence/Haas-ja-v1.5-CoreML"
+            let cPrefix = "Haas-ja-v1.5-int8/"
+            files = [
+                ("config.json", 916),
+                ("decoder.bin", 25019004),
+                ("encoder.mlpackage/Data/com.apple.CoreML/model.mlmodel", 4522092),
+                ("encoder.mlpackage/Data/com.apple.CoreML/weights/weight.bin", 635690510),
+                ("encoder.mlpackage/Manifest.json", 617),
+                ("mel_filterbank.f32", 131584),
+                ("mel_window.f32", 1600),
+                ("speaker.mlpackage/Data/com.apple.CoreML/model.mlmodel", 439541),
+                ("speaker.mlpackage/Data/com.apple.CoreML/weights/weight.bin", 50800064),
+                ("speaker.mlpackage/Manifest.json", 617),
+                ("tokenizer.json", 405686),
+                ("vocab.json", 23661),
+            ].map { (cRepo, cPrefix + $0.0, Int64($0.1), $0.0) }
         }
         if model == .haas {
             let hRepo = "sakurasui/Haas-ja-v1.5-sherpa-onnx-int8"
@@ -920,6 +1013,15 @@ final class CaptionEngine: ObservableObject {
                     "joiner-epoch-99-avg-1.onnx", "tokens.txt"]
         case .haas:
             return ["encoder.int8.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"]
+        case .haasStream:
+            return ["config.json", "decoder.bin", "tokenizer.json", "vocab.json",
+                    "mel_filterbank.f32", "mel_window.f32",
+                    "encoder.mlpackage/Manifest.json",
+                    "encoder.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+                    "encoder.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+                    "speaker.mlpackage/Manifest.json",
+                    "speaker.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+                    "speaker.mlpackage/Data/com.apple.CoreML/weights/weight.bin"]
         default:
             return ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc",
                     "TextDecoder.mlmodelc"]
@@ -1051,6 +1153,7 @@ final class CaptionEngine: ObservableObject {
         shownTimelineId = nil
         heldRealtime = nil
         heldPrefetch = nil
+        resetHaasLive()
         // 不取消预识别循环：seek/load 紧接着会 startPrefetch 更新目标位置，
         // 正在读取的段读完后按 epoch 丢弃结果即可（取消会让 Reader/导出
         // 报 -11838 操作已停止，并被误记为预识别不可用）
@@ -1227,8 +1330,11 @@ final class CaptionEngine: ObservableObject {
                 // 才能跟上播放；快模型保持 4s 窗/2s 步进的细粒度时间戳
                 let slowModel = isSlowModel
                 // 慢模型窗口即段长（手动可调，默认设置 4s 时建议调到 10s 整段）
-                let chunkSeconds = min(effectiveWindowSeconds, segSeconds)
-                let chunkStep = slowModel ? chunkSeconds : stepSeconds
+                // Haas流式：整段 10s 一次 LiveSession 流式解码，phrases 自带时间戳
+                let chunkSeconds = loadedModel == .haasStream
+                    ? segSeconds : min(effectiveWindowSeconds, segSeconds)
+                let chunkStep = (slowModel || loadedModel == .haasStream)
+                    ? chunkSeconds : stepSeconds
                 var offset = 0.0
                 while offset + 1.5 <= segSeconds {
                     if loopId != prefetchLoopId || epoch != prefetchEpoch {
@@ -2214,6 +2320,55 @@ final class CaptionEngine: ObservableObject {
     /// 帮助专有名词与断句连贯；首句/seek 后无上下文。
     private func transcribeChunk(_ chunk: [Float],
                                  context: String?) async -> ([SegmentResult], Double, Bool)? {
+        // Haas 官方 CoreML 流式：LiveSession(.stream, verbatim) 整段喂入，
+        // committed phrases 自带起止时间；draft 在 flush 前为暂定文本，
+        // 预识别段内直接定稿入时间线（实时路径见 processHaasStreamOnce）
+        if loadedModel == .haasStream {
+            guard let haas else { return nil }
+            let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 }
+                           / Float(max(chunk.count, 1)))
+            guard rms > 0.005 else { return nil }
+            let start = Date()
+            do {
+                let live = try LiveSession(transcriber: haas, method: .stream,
+                                           mode: "verbatim")
+                // 分小块喂入模拟流式到达，step 增量解码
+                let stepSamples = sampleRate / 4
+                var idx = 0
+                while idx < chunk.count {
+                    let end = min(idx + stepSamples, chunk.count)
+                    try live.push(Array(chunk[idx..<end]))
+                    while try await live.step() {}
+                    idx = end
+                }
+                _ = try await live.flush()
+                let infer = Date().timeIntervalSince(start)
+                var segments: [SegmentResult] = live.phrases.compactMap { phrase in
+                    var text = (hallucinationFilter
+                                ? Self.stripHallucination(phrase.text)
+                                : Self.stripSpecialTokens(phrase.text))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    text = Self.stripInternalRepeat(text)
+                    guard !text.isEmpty else { return nil }
+                    return SegmentResult(text: text,
+                                         start: phrase.startSeconds,
+                                         end: max(phrase.endSeconds, phrase.startSeconds))
+                }
+                if segments.isEmpty {
+                    let whole = Self.stripHallucination(live.text)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !whole.isEmpty else { return nil }
+                    segments = [SegmentResult(
+                        text: whole, start: 0,
+                        end: Double(chunk.count) / Double(sampleRate))]
+                }
+                logRawTranscribe("Haas流式 phrases=\(live.phrases.count) 文本=「\(String(live.text.prefix(60)))」 infer=\(String(format: "%.2f", infer))s")
+                return (segments, infer, false)
+            } catch {
+                logRawTranscribe("Haas流式识别抛错：\(error)", force: true)
+                return nil
+            }
+        }
         // Qwen3-ASR（sherpa-onnx）：无 segment 时间戳，用窗口起止推算；
         // 无 prompt 上下文，靠现有去重/合并逻辑
         if loadedModel?.isSherpa ?? false {
@@ -2361,8 +2516,95 @@ final class CaptionEngine: ObservableObject {
         return (cleaned, infer, promptTokens != nil)
     }
 
+
+    /// Haas 流式实时路径：持久 LiveSession 增量喂 PCM（约 0.8s 延迟），
+    /// committed phrases 走正常待显示队列+翻译；openText 为 draft 暂定文本，
+    /// 只作小字预览不上翻译管线，定稿后由 committed 句替换。
+    private func processHaasStreamOnce() async {
+        guard let haas else { return }
+        lock.lock()
+        // 攒够约 0.25s 再喂，减少 step 调用；缓冲上限已在 enqueue 控制
+        guard buffer.count >= sampleRate / 4 else { lock.unlock(); return }
+        let samples = buffer
+        let startTime = bufferStartVideoTime ?? videoTimeProvider()
+        buffer.removeAll()
+        bufferStartVideoTime = startTime + Double(samples.count) / Double(sampleRate)
+        lock.unlock()
+        // seek 跳变（喂入位置与会话预期差 >2s）：重建会话防时间轴错位
+        if haasLive != nil,
+           abs(startTime - (haasLiveStartVideoTime
+               + Double(haasFedSamples) / Double(sampleRate))) > 2 {
+            resetHaasLive()
+            haasFedSamples = 0
+        }
+        if haasLive == nil {
+            do {
+                haasLive = try LiveSession(transcriber: haas, method: .stream,
+                                           mode: "verbatim")
+                haasLiveStartVideoTime = startTime
+                haasFedSamples = 0
+                haasCommittedCount = 0
+            } catch {
+                logRawTranscribe("Haas流式会话创建失败：\(error)", force: true)
+                return
+            }
+        }
+        guard let live = haasLive else { return }
+        let inferStart = Date()
+        do {
+            try live.push(samples)
+            haasFedSamples += samples.count
+            while try await live.step() {}
+        } catch {
+            logRawTranscribe("Haas流式 step 抛错：\(error)", force: true)
+            resetHaasLive()
+            haasFedSamples = 0
+            return
+        }
+        let infer = Date().timeIntervalSince(inferStart)
+        // 新定稿句入队
+        while haasCommittedCount < live.phrases.count {
+            let phrase = live.phrases[haasCommittedCount]
+            haasCommittedCount += 1
+            var text = (hallucinationFilter
+                        ? Self.stripHallucination(phrase.text)
+                        : Self.stripSpecialTokens(phrase.text))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            text = Self.stripInternalRepeat(text)
+            guard !text.isEmpty else { continue }
+            let sentenceStart = haasLiveStartVideoTime + phrase.startSeconds
+            let sentenceEnd = haasLiveStartVideoTime
+                + max(phrase.endSeconds, phrase.startSeconds)
+            if let accepted = lastRealtimeAccepted,
+               sentenceStart - accepted.start <= 15,
+               Self.isRepeatLoop(accepted.text, text) { continue }
+            lastRealtimeText = text
+            lastRealtimeAccepted = (text, sentenceStart)
+            let line = CaptionLine(original: text, translated: nil,
+                                   videoTime: sentenceStart,
+                                   endTime: sentenceEnd,
+                                   inferSeconds: infer)
+            pending.append((line,
+                            Date().addingTimeInterval(max(displayDelay, 0)),
+                            Date()))
+            addDebug(DebugEntry(id: line.id, videoTime: sentenceStart,
+                                original: text, translated: nil,
+                                inferSeconds: infer, contextUsed: false,
+                                sentenceEnd: sentenceEnd,
+                                windowStart: haasLiveStartVideoTime))
+        }
+        // draft 预览（未定稿部分）
+        let draft = live.openText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if draft != streamDraft { streamDraft = draft }
+        flushPending()
+    }
+
     private func processOnce() async {
-        guard enabled, whisper != nil || sherpa != nil else { return }
+        guard enabled, whisper != nil || sherpa != nil || haas != nil else { return }
+        if loadedModel == .haasStream {
+            await processHaasStreamOnce()
+            return
+        }
         lock.lock()
         guard buffer.count >= windowSamples else { lock.unlock(); return }
         let chunk = Array(buffer.prefix(windowSamples))

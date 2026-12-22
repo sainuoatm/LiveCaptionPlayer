@@ -326,7 +326,7 @@ struct ContentView: View {
                 },
                 isLocked: locked
             )
-            if captionsOn, !captions.lines.isEmpty {
+            if captionsOn, !captions.lines.isEmpty || !captions.streamDraft.isEmpty {
                 VStack(spacing: 2) {
                     ForEach(captions.lines) { line in
                         VStack(spacing: 1) {
@@ -348,6 +348,17 @@ struct ContentView: View {
                         .background(Color.black.opacity(captionOpacity))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                         .transition(.opacity)
+                    }
+                    // Haas 流式 draft 暂定文本小字预览（未定稿、不翻译）
+                    if !captions.streamDraft.isEmpty {
+                        Text(captions.streamDraft)
+                            .font(.system(size: max(fontSize - 6, 10)))
+                            .foregroundStyle(.white.opacity(0.6))
+                            .lineLimit(2).minimumScaleFactor(0.7)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 8).padding(.vertical, 2)
+                            .background(Color.black.opacity(captionOpacity * 0.7))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }
                 // 换句淡入淡出平滑过渡（配合最短显示 2 秒，不闪换）
