@@ -348,7 +348,7 @@ struct BrowserTabView: View {
                 }
 
                 ZStack(alignment: .bottom) {
-                    WebViewRepresentable(webView: vm.webView)
+                    WebViewRepresentable(webView: vm.webView).id(vm.activeId)
                     if !vm.candidates.isEmpty {
                         Button {
                             showCandidates = true
@@ -419,8 +419,30 @@ struct BrowserTabView: View {
     }
 }
 
+/// 容器视图：切标签时把当前标签的 WKWebView 换入。
+/// 直接 return webView 会被 SwiftUI 复用旧视图，updateUIView 不换，
+/// 导致新标签已加载（如 Google）却仍显示旧标签的说明占位页。
 private struct WebViewRepresentable: UIViewRepresentable {
     let webView: WKWebView
-    func makeUIView(context: Context) -> WKWebView { webView }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        embed(webView, in: container)
+        return container
+    }
+    func updateUIView(_ container: UIView, context: Context) {
+        guard webView.superview !== container else { return }
+        container.subviews.forEach { $0.removeFromSuperview() }
+        embed(webView, in: container)
+    }
+    private func embed(_ view: WKWebView, in container: UIView) {
+        view.removeFromSuperview()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(view)
+        NSLayoutConstraint.activate([
+            view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            view.topAnchor.constraint(equalTo: container.topAnchor),
+            view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+    }
 }
