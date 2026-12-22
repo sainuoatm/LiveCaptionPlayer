@@ -13,25 +13,80 @@ struct SniffedVideo: Identifiable, Equatable {
     var isHLS: Bool { url.lowercased().contains(".m3u8") }
 }
 
-/// 内置浏览器：WKWebView + 视频直链嗅探（video 元素 + fetch/XHR 拦截）
+/// 内置浏览器多标签：每标签独立 WKWebView 与嗅探候选，互不串扰。
 @MainActor
 final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
-    @Published var addressText = ""
-    @Published var progress: Double = 0
-    @Published var isLoading = false
-    @Published var canGoBack = false
-    @Published var canGoForward = false
-    @Published var candidates: [SniffedVideo] = []
-    @Published var pageTitle = ""
-
-    /// 选中候选后回调：(直链, 请求头) -> 切到播放器播放
+    struct Tab: Identifiable {
+        let id = UUID()
+        let webView: WKWebView
+        var addressText = ""
+        var title = ""
+        var candidates: [SniffedVideo] = []
+        var progress: Double = 0
+        var isLoading = false
+        var canGoBack = false
+        var canGoForward = false
+        var label: String {
+            if !title.isEmpty { return title }
+            if let host = URL(string: addressText)?.host { return host }
+            return "新标签"
+        }
+    }
+    @Published var tabs: [Tab] = []
+    @Published var activeId: UUID?
     var onPlayVideo: ((String, [String: String]) -> Void)?
     var onFloatVideo: ((String, [String: String]) -> Void)?
     var onFullscreenVideo: ((String, [String: String]) -> Void)?
-
-    private(set) lazy var webView: WKWebView = makeWebView()
-    private var observations: [NSKeyValueObservation] = []
+    private var observations: [UUID: [NSKeyValueObservation]] = [:]
     private var started = false
+
+    var activeIndex: Int? { tabs.firstIndex { $0.id == activeId } }
+    var active: Tab? { activeIndex.map { tabs[$0] } }
+    var webView: WKWebView {
+        if tabs.isEmpty { newTab() }
+        return active?.webView ?? tabs[0].webView
+    }
+    // 兼容旧接口：均指向当前标签
+    var addressText: String {
+        get { active?.addressText ?? "" }
+        set { if let i = activeIndex { tabs[i].addressText = newValue } }
+    }
+    var candidates: [SniffedVideo] { active?.candidates ?? [] }
+    var progress: Double { active?.progress ?? 0 }
+    var isLoading: Bool { active?.isLoading ?? false }
+    var canGoBack: Bool { active?.canGoBack ?? false }
+    var canGoForward: Bool { active?.canGoForward ?? false }
+    var pageTitle: String { active?.title ?? "" }
+
+    func startIfNeeded() {
+        guard !started else { return }
+        started = true
+        let last = UserDefaults.standard.string(forKey: "browserLastURL")
+        newTab(url: last.flatMap { URL(string: $0) })
+    }
+
+    func newTab(url: URL? = nil) {
+        let view = makeWebView()
+        let tab = Tab(webView: view)
+        tabs.append(tab)
+        activeId = tab.id
+        observe(tab)
+        if let url { view.load(URLRequest(url: url)) }
+        else { view.loadHTMLString(Self.homeHTML, baseURL: nil) }
+    }
+
+    func select(_ id: UUID) { activeId = id }
+
+    func close(_ id: UUID) {
+        guard let i = tabs.firstIndex(where: { $0.id == id }) else { return }
+        tabs[i].webView.stopLoading()
+        observations[id] = nil
+        tabs.remove(at: i)
+        if tabs.isEmpty { newTab(); return }
+        if activeId == id {
+            activeId = tabs[min(i, tabs.count - 1)].id
+        }
+    }
 
     private func makeWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -47,41 +102,27 @@ final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, 
         view.navigationDelegate = self
         view.allowsBackForwardNavigationGestures = true
         view.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-        observations = [
-            view.observe(\.estimatedProgress, options: [.new]) { [weak self] v, _ in
-                Task { @MainActor in self?.progress = v.estimatedProgress }
-            },
-            view.observe(\.isLoading, options: [.new]) { [weak self] v, _ in
-                Task { @MainActor in self?.isLoading = v.isLoading }
-            },
-            view.observe(\.canGoBack, options: [.new]) { [weak self] v, _ in
-                Task { @MainActor in self?.canGoBack = v.canGoBack }
-            },
-            view.observe(\.canGoForward, options: [.new]) { [weak self] v, _ in
-                Task { @MainActor in self?.canGoForward = v.canGoForward }
-            },
-            view.observe(\.url, options: [.new]) { [weak self] v, _ in
-                Task { @MainActor in
-                    if let url = v.url { self?.addressText = url.absoluteString }
-                }
-            },
-            view.observe(\.title, options: [.new]) { [weak self] v, _ in
-                Task { @MainActor in self?.pageTitle = v.title ?? "" }
-            },
-        ]
         return view
     }
 
-    func startIfNeeded() {
-        guard !started else { return }
-        started = true
-        if let last = UserDefaults.standard.string(forKey: "browserLastURL"),
-           let url = URL(string: last) {
-            webView.load(URLRequest(url: url))
-        } else {
-            addressText = ""
-            webView.loadHTMLString(Self.homeHTML, baseURL: nil)
+    private func observe(_ tab: Tab) {
+        let id = tab.id, view = tab.webView
+        func upd(_ f: @escaping (inout Tab) -> Void) {
+            Task { @MainActor in
+                guard let i = self.tabs.firstIndex(where: { $0.id == id }) else { return }
+                f(&self.tabs[i])
+            }
         }
+        observations[id] = [
+            view.observe(\.estimatedProgress, options: [.new]) { v, _ in upd { $0.progress = v.estimatedProgress } },
+            view.observe(\.isLoading, options: [.new]) { v, _ in upd { $0.isLoading = v.isLoading } },
+            view.observe(\.canGoBack, options: [.new]) { v, _ in upd { $0.canGoBack = v.canGoBack } },
+            view.observe(\.canGoForward, options: [.new]) { v, _ in upd { $0.canGoForward = v.canGoForward } },
+            view.observe(\.url, options: [.new]) { v, _ in
+                if let u = v.url { upd { $0.addressText = u.absoluteString } }
+            },
+            view.observe(\.title, options: [.new]) { v, _ in upd { $0.title = v.title ?? "" } },
+        ]
     }
 
     func submitAddress() {
@@ -98,24 +139,23 @@ final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, 
         }
         if let target { webView.load(URLRequest(url: target)) }
     }
-
     func goBack() { webView.goBack() }
     func goForward() { webView.goForward() }
     func reload() { webView.reload() }
 
-    /// 选中候选：暂停网页视频，收集 Referer + Cookie 后交给播放器
     enum PlayMode { case player, floating, fullscreen }
     func play(_ video: SniffedVideo, mode: PlayMode = .player) {
-        let pageURL = webView.url
-        webView.evaluateJavaScript(
+        let view = webView
+        let pageURL = view.url
+        view.evaluateJavaScript(
             "document.querySelectorAll('video').forEach(function(v){try{v.pause()}catch(e){}})",
             completionHandler: nil)
-        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+        view.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
             Task { @MainActor in
                 guard let self else { return }
                 var headers: [String: String] = [:]
                 if let pageURL { headers["Referer"] = pageURL.absoluteString }
-                if let ua = self.webView.customUserAgent { headers["User-Agent"] = ua }
+                if let ua = view.customUserAgent { headers["User-Agent"] = ua }
                 let host = URL(string: video.url)?.host ?? ""
                 let matched = cookies.filter { cookie in
                     let domain = cookie.domain.hasPrefix(".")
@@ -136,38 +176,37 @@ final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, 
         }
     }
 
-    // MARK: - WKScriptMessageHandler
-
     nonisolated func userContentController(_ userContentController: WKUserContentController,
                                            didReceive message: WKScriptMessage) {
         guard message.name == "videoSniffer",
               let url = message.body as? String else { return }
-        Task { @MainActor in self.addCandidate(url) }
+        let view = message.webView
+        Task { @MainActor in self.addCandidate(url, from: view) }
     }
-
-    private func addCandidate(_ raw: String) {
+    private func addCandidate(_ raw: String, from view: WKWebView?) {
         let lower = raw.lowercased()
         guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return }
         guard lower.contains(".mp4") || lower.contains(".m3u8") || lower.contains(".m4v")
         else { return }
-        guard !candidates.contains(where: { $0.url == raw }) else { return }
-        candidates.append(SniffedVideo(url: raw))
-        if candidates.count > 50 { candidates.removeFirst(candidates.count - 50) }
+        guard let i = tabs.firstIndex(where: { $0.webView === view }) else { return }
+        guard !tabs[i].candidates.contains(where: { $0.url == raw }) else { return }
+        tabs[i].candidates.append(SniffedVideo(url: raw))
+        if tabs[i].candidates.count > 50 {
+            tabs[i].candidates.removeFirst(tabs[i].candidates.count - 50)
+        }
     }
-
-    // MARK: - WKNavigationDelegate
 
     nonisolated func webView(_ webView: WKWebView,
                              didStartProvisionalNavigation navigation: WKNavigation!) {
         Task { @MainActor in
-            self.candidates = []
+            if let i = self.tabs.firstIndex(where: { $0.webView === webView }) {
+                self.tabs[i].candidates = []
+            }
             if let url = webView.url, url.scheme == "http" || url.scheme == "https" {
                 UserDefaults.standard.set(url.absoluteString, forKey: "browserLastURL")
             }
         }
     }
-
-    // MARK: - 嗅探脚本
 
     private static let snifferJS = """
     (function() {
@@ -230,9 +269,48 @@ struct BrowserTabView: View {
     @ObservedObject var vm: BrowserViewModel
     @State private var showCandidates = false
 
+    private var tabStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(vm.tabs) { tab in
+                    HStack(spacing: 4) {
+                        Text(tab.label).font(.caption).lineLimit(1)
+                            .frame(maxWidth: 110)
+                        if !tab.candidates.isEmpty {
+                            Text("\(tab.candidates.count)")
+                                .font(.caption2.bold()).foregroundStyle(.white)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Color.indigo, in: Capsule())
+                        }
+                        Button { vm.close(tab.id) } label: {
+                            Image(systemName: "xmark").font(.caption2.bold())
+                        }
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(tab.id == vm.activeId
+                                ? Color.indigo.opacity(0.18)
+                                : Color.secondary.opacity(0.10),
+                                in: RoundedRectangle(cornerRadius: 9))
+                    .overlay(RoundedRectangle(cornerRadius: 9)
+                        .stroke(tab.id == vm.activeId ? Color.indigo : .clear, lineWidth: 1))
+                    .onTapGesture { vm.select(tab.id) }
+                }
+                Button { vm.newTab() } label: {
+                    Image(systemName: "plus").font(.caption.bold())
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .background(Color.secondary.opacity(0.10),
+                                    in: RoundedRectangle(cornerRadius: 9))
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                tabStrip
+                Divider()
                 HStack(spacing: 4) {
                     Button { vm.goBack() } label: {
                         Image(systemName: "chevron.left").frame(width: 32, height: 36)
@@ -243,7 +321,7 @@ struct BrowserTabView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "lock.fill").font(.caption2)
                             .foregroundStyle(.secondary)
-                        TextField("输入网址或搜索", text: $vm.addressText)
+                        TextField("输入网址或搜索", text: Binding(get: { vm.addressText }, set: { vm.addressText = $0 }))
                             .autocapitalization(.none).autocorrectionDisabled()
                             .keyboardType(.URL)
                             .submitLabel(.go)
