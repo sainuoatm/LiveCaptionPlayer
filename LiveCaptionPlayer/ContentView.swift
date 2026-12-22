@@ -1159,198 +1159,318 @@ struct ContentView: View {
 
     private var settingsTab: some View {
         NavigationStack {
-            Form {
-                Section {
-                    HStack(spacing: 12) {
-                        Image(systemName: "captions.bubble.fill")
-                            .font(.title).foregroundStyle(SublyTheme.accent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Subly").font(.headline)
-                            Text("实时字幕播放器 · \(appVersion)")
+            ScrollView {
+                VStack(spacing: 16) {
+                    // Hero 状态卡：App + 版本 + 就绪 + 当前模型（原型设置首页）
+                    SectionCard {
+                        SettingsCardRow {
+                            HStack(spacing: 12) {
+                                Image(systemName: "captions.bubble.fill")
+                                    .font(.system(size: 20, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                                    .background(LinearGradient(
+                                        colors: [SublyTheme.accent,
+                                                 SublyTheme.accent.opacity(0.75)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing),
+                                        in: RoundedRectangle(cornerRadius: 14))
+                                    .shadow(color: SublyTheme.accent.opacity(0.3),
+                                            radius: 6, y: 2)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Subly").font(.system(size: 15, weight: .bold))
+                                    Text("实时字幕播放器 · \(appVersion)")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if captions.isReady {
+                                    HStack(spacing: 5) {
+                                        Circle().fill(SublyTheme.ready)
+                                            .frame(width: 6, height: 6)
+                                        Text("就绪")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(SublyTheme.ready)
+                                    }
+                                    .padding(.horizontal, 10).padding(.vertical, 4)
+                                    .background(SublyTheme.ready.opacity(0.12),
+                                                in: Capsule())
+                                    .overlay(Capsule().strokeBorder(
+                                        SublyTheme.ready.opacity(0.25),
+                                        lineWidth: SublyTheme.hairlineWidth))
+                                }
+                            }
+                        }
+                        SettingsCardRow(isLast: true) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "cpu")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(SublyTheme.accent)
+                                Text("当前模型").foregroundStyle(.secondary)
+                                Spacer()
+                                Text((WhisperModel(rawValue: modelRaw) ?? .small).label)
+                                    .fontWeight(.medium)
+                                    .multilineTextAlignment(.trailing)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .font(.system(size: 12))
+                        }
+                    }
+                    SectionCard(title: "字幕识别") {
+                        SettingsCardRow {
+                            Toggle("字幕开关", isOn: $captionsOn)
+                        }
+                        SettingsCardRow {
+                            Picker("识别语言", selection: $languageRaw) {
+                                ForEach(CaptionLanguage.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                            }
+                            .pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        SettingsCardRow(isLast: true) {
+                            Toggle("幻听过滤", isOn: $hallucinationFilter)
+                        }
+                    }
+                    SectionCard(title: "预识别与缓存") {
+                        SettingsCardRow {
+                            Toggle("预识别", isOn: $prefetchOn)
+                        }
+                        SettingsCardRow {
+                            Picker("预识别提前量（基准）", selection: $prefetchAhead) {
+                                Text("15 秒").tag(15.0)
+                                Text("30 秒").tag(30.0)
+                                Text("60 秒").tag(60.0)
+                            }
+                            .pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        SettingsCardRow {
+                            Text("提前量自适应：识别快自动扩大（最高 120 秒）备足字幕与译文，识别慢自动收紧防落后；下一段音频与当前段识别并行预取。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        if captions.isReady {
-                            Label("就绪", systemImage: "checkmark.circle.fill")
-                                .font(.footnote).foregroundStyle(.green)
+                        SettingsCardRow {
+                            Toggle("字幕缓存", isOn: $captionCacheOn)
                         }
-                    }
-                    HStack(spacing: 8) {
-                        Image(systemName: "cpu").foregroundStyle(SublyTheme.accent)
-                        Text("当前模型").foregroundStyle(.secondary)
-                        Spacer()
-                        Text((WhisperModel(rawValue: modelRaw) ?? .small).label)
-                            .multilineTextAlignment(.trailing)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .font(.footnote)
-                    .padding(.vertical, 2)
-                }
-                Section("字幕识别") {
-                    Toggle("字幕开关", isOn: $captionsOn)
-                    Picker("识别语言", selection: $languageRaw) {
-                        ForEach(CaptionLanguage.allCases) { Text($0.rawValue).tag($0.rawValue) }
-                    }
-                    Toggle("幻听过滤", isOn: $hallucinationFilter)
-                }
-                Section("预识别与缓存") {
-                    Toggle("预识别", isOn: $prefetchOn)
-                    Picker("预识别提前量（基准）", selection: $prefetchAhead) {
-                        Text("15 秒").tag(15.0)
-                        Text("30 秒").tag(30.0)
-                        Text("60 秒").tag(60.0)
-                    }
-                    Text("提前量自适应：识别快自动扩大（最高 120 秒）备足字幕与译文，识别慢自动收紧防落后；下一段音频与当前段识别并行预取。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Toggle("字幕缓存", isOn: $captionCacheOn)
-                    Text("预识别结果与译文按视频+模型持久保存（上限 50MB，自动淘汰最旧）；换模型自动失效，低质量段提前量充足时自动重识别。关闭后不读不写缓存。当前占用 \(byteText(captions.captionCacheBytes()))。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Button("重新识别当前段") {
-                        captionCacheNotice = captions.reRecognizeCurrentSegment()
-                            ? "已删除当前段缓存并重新识别" : "尚无正在播放的视频"
-                    }
-                    Button("清除当前视频字幕缓存") {
-                        captionCacheNotice = captions.clearCurrentVideoCaptionCache()
-                            ? "已清除并重新预识别" : "尚无正在播放的视频"
-                    }
-                    Button("清除全部字幕缓存", role: .destructive) {
-                        captions.clearAllCaptionCache()
-                        captionCacheNotice = "已清除全部字幕缓存"
-                    }
-                    if let captionCacheNotice {
-                        Text(captionCacheNotice)
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-                Section("识别进阶") {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack { Text("识别窗口")
-                            Slider(value: Binding(get: { windowSeconds },
-                                              set: { windowSeconds = $0
-                                                     windowManual = true }),
-                                   in: 2...10, step: 0.5)
-                            Text(String(format: "%.1f秒", windowSeconds))
-                                .monospacedDigit() }
-                        Text("快模型（SenseVoice/Zipformer）建议 6 秒长句更完整；慢模型（kotoba 原版/Qwen3）窗口即段长，建议 10 秒；改动即时生效")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Toggle("上下文识别", isOn: $contextOn)
-                }
-                Section("翻译") {
-                    Picker("翻译引擎", selection: $translationEngineRaw) {
-                        ForEach(TranslationEngine.allCases) { Text($0.rawValue).tag($0.rawValue) }
-                    }
-                    HStack {
-                        SecureField(deeplKeySaved ? "DeepL API key（已保存）" : "DeepL API key",
-                                    text: $deeplKeyInput)
-                            .autocapitalization(.none).autocorrectionDisabled()
-                        Button("保存") {
-                            DeepLKeychain.save(deeplKeyInput)
-                            deeplKeySaved = DeepLKeychain.load() != nil
-                            deeplKeyInput = ""
+                        SettingsCardRow {
+                            Text("预识别结果与译文按视频+模型持久保存（上限 50MB，自动淘汰最旧）；换模型自动失效，低质量段提前量充足时自动重识别。关闭后不读不写缓存。当前占用 \(byteText(captions.captionCacheBytes()))。")
+                                .font(.footnote).foregroundStyle(.secondary)
                         }
-                        .disabled(deeplKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
-                        if deeplKeySaved {
-                            Button("清除", role: .destructive) {
-                                DeepLKeychain.delete()
-                                deeplKeySaved = false
+                        SettingsCardRow {
+                            Button("重新识别当前段") {
+                                captionCacheNotice = captions.reRecognizeCurrentSegment()
+                                    ? "已删除当前段缓存并重新识别" : "尚无正在播放的视频"
+                            }
+                        }
+                        SettingsCardRow {
+                            Button("清除当前视频字幕缓存") {
+                                captionCacheNotice = captions.clearCurrentVideoCaptionCache()
+                                    ? "已清除并重新预识别" : "尚无正在播放的视频"
+                            }
+                        }
+                        SettingsCardRow(isLast: captionCacheNotice == nil) {
+                            Button("清除全部字幕缓存", role: .destructive) {
+                                captions.clearAllCaptionCache()
+                                captionCacheNotice = "已清除全部字幕缓存"
+                            }
+                        }
+                        if let captionCacheNotice {
+                            SettingsCardRow(isLast: true) {
+                                Text(captionCacheNotice)
+                                    .font(.footnote).foregroundStyle(.secondary)
                             }
                         }
                     }
-                    HStack {
-                        Button(deeplTesting ? "测试中…" : "测试 key") {
-                            deeplTesting = true
-                            deeplTestResult = nil
-                            Task {
-                                deeplTestResult = await DeepLTranslator.shared.testKey()
-                                deeplTesting = false
+                    SectionCard(title: "识别进阶") {
+                        SettingsCardRow {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack { Text("识别窗口")
+                                    Slider(value: Binding(get: { windowSeconds },
+                                                      set: { windowSeconds = $0
+                                                             windowManual = true }),
+                                           in: 2...10, step: 0.5)
+                                    Text(String(format: "%.1f秒", windowSeconds))
+                                        .monospacedDigit() }
+                                Text("快模型（SenseVoice/Zipformer）建议 6 秒长句更完整；慢模型（kotoba 原版/Qwen3）窗口即段长，建议 10 秒；改动即时生效")
+                                    .font(.footnote).foregroundStyle(.secondary)
                             }
                         }
-                        .disabled(deeplTesting || !deeplKeySaved)
-                        if deeplTesting { ProgressView() }
+                        SettingsCardRow(isLast: true) {
+                            Toggle("上下文识别", isOn: $contextOn)
+                        }
                     }
-                    if let deeplTestResult {
-                        Text(deeplTestResult)
-                            .font(.footnote)
-                            .foregroundStyle(deeplTestResult.hasPrefix("✓") ? .green : .red)
-                    }
-                    Text("DeepL Free key 以 :fx 结尾自动走免费域名；无 key 时自动跳过走 Google。key 只存本机 Keychain。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Section("字幕外观") {
-                    Picker("显示模式", selection: $displayModeRaw) {
-                        ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
-                    }
-                    Picker("字幕位置", selection: $positionRaw) {
-                        ForEach(CaptionPosition.allCases) { Text($0.rawValue).tag($0.rawValue) }
-                    }
-                    Picker("保留句数", selection: $keepCount) {
-                        Text("1 句（新句替换旧句）").tag(1)
-                        Text("2 句").tag(2)
-                    }
-                    HStack { Text("字号").frame(width: 72, alignment: .leading); Slider(value: $fontSize, in: 13...28, step: 1)
-                        Text("\(Int(fontSize))").monospacedDigit() }
-                    HStack { Text("背景透明度").frame(width: 72, alignment: .leading)
-                        Slider(value: $captionOpacity, in: 0...1, step: 0.05)
-                        Text("\(Int(captionOpacity * 100))%").monospacedDigit() }
-                    Picker("长按倍速", selection: $longPressRate) {
-                        Text("2x").tag(2.0)
-                        Text("3x").tag(3.0)
-                    }
-                    Button("字幕位置复位") { captionOffsetY = 0 }
-                    HStack { Text("字幕延迟").frame(width: 72, alignment: .leading)
-                        Slider(value: $captionDelay, in: -2...2, step: 0.25)
-                        Text(String(format: "%+.2gs", captionDelay)).monospacedDigit() }
-                }
-                Section("模型管理") {
-                    Picker("下载源", selection: $endpointRaw) {
-                        ForEach(DownloadEndpoint.allCases) { Text($0.rawValue).tag($0.rawValue) }
-                    }
-                    ForEach(WhisperModel.allCases) { model in
-                        modelRow(model)
-                    }
-                    Text("模型保存在本机，启动直接加载；使用中的模型需先切换才能删除。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Section("调试") {
-                    Toggle("调试模式", isOn: $debugMode)
-                    Text("开启后主页下方显示识别日志（时间戳/原文/译文/耗时），可一键复制或分享；可加载 SRT 参考字幕按播放时间对照。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Section("关于 Subly") {
-                    HStack {
-                        Text("版本")
-                        Spacer()
-                        Text(appVersion).foregroundStyle(.secondary).monospacedDigit()
-                    }
-                    switch updateChecker.state {
-                    case .checking:
-                        HStack { ProgressView(); Text("正在检查更新…") }
-                    case .upToDate:
-                        Text("已是最新版本").foregroundStyle(.secondary)
-                    case let .updateAvailable(version, url, _):
-                        Text("有新版本 v\(version)").foregroundStyle(.orange)
-                        HStack {
-                            updateDownloadButton
-                            Spacer()
-                            Button(copiedUpdateLink ? "已复制链接" : "复制 Release 链接") {
-                                UIPasteboard.general.string = url.absoluteString
-                                copiedUpdateLink = true
+                    SectionCard(title: "翻译") {
+                        SettingsCardRow {
+                            Picker("翻译引擎", selection: $translationEngineRaw) {
+                                ForEach(TranslationEngine.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                            }
+                            .pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        SettingsCardRow {
+                            HStack {
+                                SecureField(deeplKeySaved ? "DeepL API key（已保存）" : "DeepL API key",
+                                            text: $deeplKeyInput)
+                                    .autocapitalization(.none).autocorrectionDisabled()
+                                Button("保存") {
+                                    DeepLKeychain.save(deeplKeyInput)
+                                    deeplKeySaved = DeepLKeychain.load() != nil
+                                    deeplKeyInput = ""
+                                }
+                                .disabled(deeplKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                                if deeplKeySaved {
+                                    Button("清除", role: .destructive) {
+                                        DeepLKeychain.delete()
+                                        deeplKeySaved = false
+                                    }
+                                }
                             }
                         }
-                        updateDownloadProgress
-                    case .failed:
-                        Text("检查失败，请检查网络后重试")
-                            .foregroundStyle(.secondary)
-                    case .idle:
-                        EmptyView()
+                        SettingsCardRow {
+                            HStack {
+                                Button(deeplTesting ? "测试中…" : "测试 key") {
+                                    deeplTesting = true
+                                    deeplTestResult = nil
+                                    Task {
+                                        deeplTestResult = await DeepLTranslator.shared.testKey()
+                                        deeplTesting = false
+                                    }
+                                }
+                                .disabled(deeplTesting || !deeplKeySaved)
+                                if deeplTesting { ProgressView() }
+                            }
+                        }
+                        if let deeplTestResult {
+                            SettingsCardRow {
+                                Text(deeplTestResult)
+                                    .font(.footnote)
+                                    .foregroundStyle(deeplTestResult.hasPrefix("✓") ? .green : .red)
+                            }
+                        }
+                        SettingsCardRow(isLast: true) {
+                            Text("DeepL Free key 以 :fx 结尾自动走免费域名；无 key 时自动跳过走 Google。key 只存本机 Keychain。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
-                    Button("检查更新") { updateChecker.check(manual: true) }
+                    SectionCard(title: "字幕外观") {
+                        SettingsCardRow {
+                            Picker("显示模式", selection: $displayModeRaw) {
+                                ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                            }
+                            .pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        SettingsCardRow {
+                            Picker("字幕位置", selection: $positionRaw) {
+                                ForEach(CaptionPosition.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                            }
+                            .pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        SettingsCardRow {
+                            Picker("保留句数", selection: $keepCount) {
+                                Text("1 句（新句替换旧句）").tag(1)
+                                Text("2 句").tag(2)
+                            }
+                            .pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        SettingsCardRow {
+                            HStack { Text("字号").frame(width: 72, alignment: .leading); Slider(value: $fontSize, in: 13...28, step: 1)
+                                Text("\(Int(fontSize))").monospacedDigit() }
+                        }
+                        SettingsCardRow {
+                            HStack { Text("背景透明度").frame(width: 72, alignment: .leading)
+                                Slider(value: $captionOpacity, in: 0...1, step: 0.05)
+                                Text("\(Int(captionOpacity * 100))%").monospacedDigit() }
+                        }
+                        SettingsCardRow {
+                            Picker("长按倍速", selection: $longPressRate) {
+                                Text("2x").tag(2.0)
+                                Text("3x").tag(3.0)
+                            }
+                            .pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        SettingsCardRow {
+                            Button("字幕位置复位") { captionOffsetY = 0 }
+                        }
+                        SettingsCardRow(isLast: true) {
+                            HStack { Text("字幕延迟").frame(width: 72, alignment: .leading)
+                                Slider(value: $captionDelay, in: -2...2, step: 0.25)
+                                Text(String(format: "%+.2gs", captionDelay)).monospacedDigit() }
+                        }
+                    }
+                    SectionCard(title: "模型管理",
+                                footer: "模型保存在本机，启动直接加载；使用中的模型需先切换才能删除。") {
+                        SettingsCardRow {
+                            Picker("下载源", selection: $endpointRaw) {
+                                ForEach(DownloadEndpoint.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                            }
+                            .pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        ForEach(Array(WhisperModel.allCases.enumerated()),
+                                id: \.element.id) { index, model in
+                            SettingsCardRow(
+                                isLast: index == WhisperModel.allCases.count - 1) {
+                                modelRow(model)
+                            }
+                        }
+                    }
+                    SectionCard(title: "调试",
+                                footer: "开启后主页下方显示识别日志（时间戳/原文/译文/耗时），可一键复制或分享；可加载 SRT 参考字幕按播放时间对照。") {
+                        SettingsCardRow(isLast: true) {
+                            HStack(spacing: 10) {
+                                SettingsIcon(systemName: "terminal")
+                                Toggle("调试模式", isOn: $debugMode)
+                            }
+                        }
+                    }
+                    SectionCard(title: "关于 Subly") {
+                        SettingsCardRow {
+                            HStack {
+                                Text("版本")
+                                Spacer()
+                                Text(appVersion).foregroundStyle(.secondary).monospacedDigit()
+                            }
+                        }
+                        switch updateChecker.state {
+                        case .checking:
+                            SettingsCardRow {
+                                HStack { ProgressView(); Text("正在检查更新…") }
+                            }
+                        case .upToDate:
+                            SettingsCardRow {
+                                Text("已是最新版本").foregroundStyle(.secondary)
+                            }
+                        case let .updateAvailable(version, url, _):
+                            SettingsCardRow {
+                                Text("有新版本 v\(version)").foregroundStyle(.orange)
+                            }
+                            SettingsCardRow {
+                                HStack {
+                                    updateDownloadButton
+                                    Spacer()
+                                    Button(copiedUpdateLink ? "已复制链接" : "复制 Release 链接") {
+                                        UIPasteboard.general.string = url.absoluteString
+                                        copiedUpdateLink = true
+                                    }
+                                }
+                            }
+                            SettingsCardRow {
+                                updateDownloadProgress
+                            }
+                        case .failed:
+                            SettingsCardRow {
+                                Text("检查失败，请检查网络后重试")
+                                    .foregroundStyle(.secondary)
+                            }
+                        case .idle:
+                            EmptyView()
+                        }
+                        SettingsCardRow(isLast: true) {
+                            Button("检查更新") { updateChecker.check(manual: true) }
+                        }
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .padding(.bottom, 28)
             }
+            .background(SublyTheme.canvas)
             .font(.subheadline)
-            .contentMargins(.bottom, 28, for: .scrollContent)
-            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 8) }
             .onAppear { captions.refreshModelSizes() }
             .alert("删除模型？", isPresented: Binding(
                 get: { modelToDelete != nil },
