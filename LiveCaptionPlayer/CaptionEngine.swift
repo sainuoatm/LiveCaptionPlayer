@@ -115,6 +115,8 @@ enum WhisperModel: String, CaseIterable, Identifiable {
     case senseVoice = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
     /// ReazonSpeech Zipformer 日语（sherpa-onnx transducer，约177MB，快）
     case reazon = "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01"
+    /// Haas-ja-v1.5 日语（sherpa-onnx 社区 int8 版，CER 5.11% 开源最准，约908MB）
+    case haas = "sherpa-onnx-haas-ja-v1.5-int8"
     var id: String { rawValue }
     var shortName: String {
         switch self {
@@ -127,6 +129,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .qwen3: return "Qwen3-ASR"
         case .senseVoice: return "SenseVoice"
         case .reazon: return "ReazonSpeech"
+        case .haas: return "Haas-ja-v1.5"
         }
     }
     /// 已知约总大小（MB），下载回调不给字节数时估算进度显示
@@ -141,6 +144,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .qwen3: return 987
         case .senseVoice: return 240
         case .reazon: return 177
+        case .haas: return 908
         }
     }
     var label: String {
@@ -154,6 +158,7 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .qwen3: return "Qwen3-ASR 0.6B（多语言，约990MB）"
         case .senseVoice: return "SenseVoice-Small（中日韩英粤，快，约240MB）"
         case .reazon: return "ReazonSpeech Zipformer（日语，快，约177MB）"
+        case .haas: return "Haas-ja-v1.5（日语，最准，约908MB）"
         }
     }
     /// 模型管理紧凑行小字说明（大小由状态行合并显示）
@@ -168,12 +173,13 @@ enum WhisperModel: String, CaseIterable, Identifiable {
         case .qwen3: return "0.6B · 多语言"
         case .senseVoice: return "中日韩英粤 · 快"
         case .reazon: return "Zipformer · 日语 · 快"
+        case .haas: return "日语 · 最准 · int8"
         }
     }
     /// kotoba 系（原版/量化版）：固定日语、关 prompt、withoutTimestamps
     var isKotoba: Bool { self == .kotoba || self == .kotobaQuantized }
     /// sherpa-onnx 引擎模型（与 WhisperKit 二选一）
-    var isSherpa: Bool { self == .qwen3 || self == .senseVoice || self == .reazon }
+    var isSherpa: Bool { self == .qwen3 || self == .senseVoice || self == .reazon || self == .haas }
 }
 
 enum DownloadEndpoint: String, CaseIterable, Identifiable {
@@ -319,7 +325,7 @@ final class CaptionEngine: ObservableObject {
     var effectiveWindowSeconds: Double {
         if windowManuallySet { return min(max(windowSeconds, 2), 10) }
         if isSlowModel { return 10 }
-        if loadedModel == .senseVoice || loadedModel == .reazon { return 6 }
+        if loadedModel == .senseVoice || loadedModel == .reazon || loadedModel == .haas { return 6 }
         return min(max(windowSeconds, 2), 10)
     }
     var isSlowModel: Bool { loadedModel == .kotoba || loadedModel == .qwen3 }
@@ -527,6 +533,19 @@ final class CaptionEngine: ObservableObject {
                             joiner: folder.appendingPathComponent("joiner-epoch-99-avg-1.onnx").path),
                         numThreads: 4))
                 return SherpaOnnxOfflineRecognizer(config: &config)
+            case .haas:
+                // Haas-ja-v1.5 社区 int8：nemo_transducer + featureDim 128
+                var config = sherpaOnnxOfflineRecognizerConfig(
+                    featConfig: sherpaOnnxFeatureConfig(featureDim: 128),
+                    modelConfig: sherpaOnnxOfflineModelConfig(
+                        tokens: folder.appendingPathComponent("tokens.txt").path,
+                        transducer: sherpaOnnxOfflineTransducerModelConfig(
+                            encoder: folder.appendingPathComponent("encoder.int8.onnx").path,
+                            decoder: folder.appendingPathComponent("decoder.onnx").path,
+                            joiner: folder.appendingPathComponent("joiner.onnx").path),
+                        numThreads: 4,
+                        modelType: "nemo_transducer"))
+                return SherpaOnnxOfflineRecognizer(config: &config)
             default: // qwen3
                 var config = sherpaOnnxOfflineRecognizerConfig(
                     featConfig: sherpaOnnxFeatureConfig(),
@@ -674,6 +693,15 @@ final class CaptionEngine: ObservableObject {
                 ("joiner-epoch-99-avg-1.onnx", 10720115),
                 ("tokens.txt", 45754),
             ].map { (rRepo, $0.0, Int64($0.1), $0.0) }
+        }
+        if model == .haas {
+            let hRepo = "sakurasui/Haas-ja-v1.5-sherpa-onnx-int8"
+            files = [
+                ("encoder.int8.onnx", 879748302),
+                ("decoder.onnx", 15793936),
+                ("joiner.onnx", 12158641),
+                ("tokens.txt", 28704),
+            ].map { (hRepo, $0.0, Int64($0.1), $0.0) }
         }
         let total = files.reduce(Int64(0)) { $0 + $1.2 }
         var done: Int64 = 0
@@ -890,6 +918,8 @@ final class CaptionEngine: ObservableObject {
             return ["encoder-epoch-99-avg-1.int8.onnx",
                     "decoder-epoch-99-avg-1.onnx",
                     "joiner-epoch-99-avg-1.onnx", "tokens.txt"]
+        case .haas:
+            return ["encoder.int8.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"]
         default:
             return ["MelSpectrogram.mlmodelc", "AudioEncoder.mlmodelc",
                     "TextDecoder.mlmodelc"]
