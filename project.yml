@@ -24,7 +24,7 @@ targets:
       properties:
         CFBundleDisplayName: Subly
         CFBundleShortVersionString: "0.1.28"
-        CFBundleVersion: "28"
+        CFBundleVersion: "30"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
