@@ -58,7 +58,6 @@ struct ContentView: View {
     @State private var refOriginalURL = ReferenceSubtitles.artplayerOriginalURL
     @State private var refTranslatedURL = ReferenceSubtitles.artplayerTranslatedURL
     @State private var copiedLog = false
-    @State private var showSettings = false
     @State private var showFullscreen = false
     @State private var scrubbing = false
     @State private var scrubValue = 0.0
@@ -76,6 +75,9 @@ struct ContentView: View {
     @State private var debugExpanded = false
     @State private var modelToDelete: WhisperModel?
     @State private var modelNotice: String?
+    @State private var showMiniPlayer = false
+    @State private var miniOffset = CGSize.zero
+    @State private var miniDragStart = CGSize.zero
 
     private var displayMode: CaptionDisplayMode {
         CaptionDisplayMode(rawValue: displayModeRaw) ?? .bilingual
@@ -101,6 +103,7 @@ struct ContentView: View {
     }
 
     var body: some View {
+        ZStack(alignment: .bottomTrailing) {
         TabView(selection: $selectedTab) {
             playerTab
                 .tabItem { Label("播放器", systemImage: "play.rectangle.fill") }
@@ -111,7 +114,12 @@ struct ContentView: View {
             filesTab
                 .tabItem { Label("文件", systemImage: "folder.fill") }
                 .tag(2)
+            settingsTab
+                .tabItem { Label("设置", systemImage: "gearshape.fill") }
+                .tag(3)
         }
+        .tint(.indigo)
+        .onChange(of: settingsSignature) { _, _ in applySettings() }
         .sheet(item: $shareItem) { item in ShareSheet(items: [item.url]) }
         .onChange(of: updateChecker.shareFileURL) { _, url in
             if let url {
@@ -122,6 +130,74 @@ struct ContentView: View {
         .onChange(of: selectedTab) { _, tab in
             // 切到播放器时挂起浏览器媒体活动，避免后台占用拖慢识别
             browser.webView.setAllMediaPlaybackSuspended(tab == 0)
+        }
+        if showMiniPlayer && selectedTab != 0 {
+            miniPlayer
+                .padding(.trailing, 12).padding(.bottom, 64)
+                .offset(miniOffset)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+        }
+        .animation(.easeInOut(duration: 0.25), value: showMiniPlayer)
+    }
+
+    /// 悬浮小窗播放器：浏览器嗅探视频直接小窗播放，可拖动，
+    /// 点展开进播放器页/全屏（全套手势），关闭停止播放
+    private var miniPlayer: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
+                PlayerLayerView(player: vm.player) { layer in
+                    vm.registerPlayerLayer(layer)
+                }
+                if captionsOn, let line = captions.lines.last,
+                   let translated = line.translated {
+                    Text(translated)
+                        .font(.caption2.bold()).foregroundStyle(.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .padding(.bottom, 26).padding(.horizontal, 6)
+                }
+                HStack(spacing: 16) {
+                    Button { vm.togglePlay() } label: {
+                        Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill")
+                    }
+                    Spacer()
+                    Button {
+                        showMiniPlayer = false
+                        selectedTab = 0
+                        showFullscreen = true
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                    Button {
+                        showMiniPlayer = false
+                        if vm.isPlaying { vm.togglePlay() }
+                    } label: { Image(systemName: "xmark") }
+                }
+                .foregroundStyle(.white).font(.footnote.bold())
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(LinearGradient(colors: [.clear, .black.opacity(0.6)],
+                                           startPoint: .top, endPoint: .bottom))
+            }
+            .frame(width: 220, height: 124)
+            .background(Color.black)
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .shadow(radius: 10)
+            .onTapGesture {
+                showMiniPlayer = false
+                selectedTab = 0
+            }
+            .gesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { v in
+                        miniOffset = CGSize(
+                            width: miniDragStart.width + v.translation.width,
+                            height: miniDragStart.height + v.translation.height)
+                    }
+                    .onEnded { _ in miniDragStart = miniOffset }
+            )
         }
     }
 
@@ -141,17 +217,23 @@ struct ContentView: View {
                 ScrollView {
                 VStack(spacing: 0) {
                 HStack(spacing: 8) {
+                    Image(systemName: "link").foregroundStyle(.secondary)
                     TextField("粘贴视频直链（mp4 / m3u8）", text: $urlText)
-                        .textFieldStyle(.roundedBorder)
                         .autocapitalization(.none).autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .submitLabel(.go)
+                        .onSubmit { play(urlText) }
                     Button {
                         if let s = UIPasteboard.general.string { urlText = s }
                     } label: { Image(systemName: "doc.on.clipboard") }
-                        .buttonStyle(.bordered)
-                    Button("播放") { play(urlText) }.buttonStyle(.borderedProminent)
+                    Button("播放") { play(urlText) }
+                        .buttonStyle(.borderedProminent)
+                        .clipShape(Capsule())
                 }
-                .padding(.horizontal, 12).padding(.top, 10)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Color.secondary.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 12).padding(.top, 12)
 
                 if let error = vm.errorMessage {
                     Text(error).foregroundStyle(.red).font(.footnote)
@@ -179,11 +261,7 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { captionQuickMenu }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showSettings = true } label: { Image(systemName: "gearshape") }
-                }
             }
-            .onChange(of: settingsSignature) { _, _ in applySettings() }
             .translationTask(
                 source: Locale.Language(identifier: "ja"),
                 target: Locale.Language(identifier: "zh-Hans")
@@ -272,15 +350,27 @@ struct ContentView: View {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
             }
-            .sheet(isPresented: $showSettings) { settings }
             .fullScreenCover(isPresented: $showFullscreen) { fullscreenView }
             .onAppear {
                 vm.captions = captions
                 captions.videoTimeProvider = { [weak vm] in vm?.currentTime ?? 0 }
                 browser.onPlayVideo = { url, headers in
+                    showMiniPlayer = false
                     selectedTab = 0
                     urlText = url
                     play(url, headers: headers)
+                }
+                browser.onFloatVideo = { url, headers in
+                    urlText = url
+                    play(url, headers: headers)
+                    showMiniPlayer = true
+                }
+                browser.onFullscreenVideo = { url, headers in
+                    showMiniPlayer = false
+                    selectedTab = 0
+                    urlText = url
+                    play(url, headers: headers)
+                    showFullscreen = true
                 }
                 applySettings()
                 retryModel()
@@ -602,7 +692,7 @@ struct ContentView: View {
             Picker("识别语言", selection: $languageRaw) {
                 ForEach(CaptionLanguage.allCases) { Text($0.rawValue).tag($0.rawValue) }
             }
-            Button { showSettings = true } label: { Label("更多字幕设置", systemImage: "gearshape") }
+            Button { selectedTab = 3 } label: { Label("更多字幕设置", systemImage: "gearshape") }
         } label: {
             Image(systemName: captionsOn ? "captions.bubble.fill" : "captions.bubble")
         }
@@ -769,7 +859,7 @@ struct ContentView: View {
                             urlText = item; play(item)
                         } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: "play.circle").foregroundStyle(.secondary)
+                                Image(systemName: "play.circle.fill").foregroundStyle(.indigo)
                                 Text(item).lineLimit(1).font(.footnote)
                                     .foregroundStyle(.primary)
                             }
@@ -783,8 +873,10 @@ struct ContentView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    Divider().padding(.leading, 12)
+                    .padding(.horizontal, 12).padding(.vertical, 9)
+                    .background(Color.secondary.opacity(0.07),
+                                in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 12).padding(.bottom, 6)
                 }
             }
         }
@@ -980,7 +1072,7 @@ struct ContentView: View {
                         } label: {
                             HStack {
                                 Image(systemName: "folder.fill")
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(.indigo)
                                 Text(root.name)
                                 Spacer()
                                 DirSizeText(url: root.url)
@@ -1021,12 +1113,34 @@ struct ContentView: View {
 
     // MARK: - 设置
 
-    private var settings: some View {
+    private var settingsTab: some View {
         NavigationStack {
             Form {
-                Section("字幕") {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "captions.bubble.fill")
+                            .font(.title).foregroundStyle(.indigo)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Subly").font(.headline)
+                            Text("实时字幕播放器 · \(appVersion)")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if captions.isReady {
+                            Label("模型就绪", systemImage: "checkmark.circle.fill")
+                                .font(.footnote).foregroundStyle(.green)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                Section("字幕识别") {
                     Toggle("字幕开关（识别与显示）", isOn: $captionsOn)
+                    Picker("识别语言", selection: $languageRaw) {
+                        ForEach(CaptionLanguage.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    }
                     Toggle("幻听过滤（去掉音乐段假字幕）", isOn: $hallucinationFilter)
+                }
+                Section("预识别与缓存") {
                     Toggle("预识别（默认开，提前识别，字幕与语音同步）",
                            isOn: $prefetchOn)
                     Picker("预识别提前量（基准）", selection: $prefetchAhead) {
@@ -1056,6 +1170,8 @@ struct ContentView: View {
                         Text(captionCacheNotice)
                             .font(.footnote).foregroundStyle(.secondary)
                     }
+                }
+                Section("识别进阶") {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack { Text("识别窗口")
                             Slider(value: Binding(get: { windowSeconds },
@@ -1068,12 +1184,13 @@ struct ContentView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Toggle("上下文识别（上一句喂给下一窗口）", isOn: $contextOn)
+                }
+                Section("字幕外观") {
                     Picker("显示模式", selection: $displayModeRaw) {
                         ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
-                    Picker("识别语言", selection: $languageRaw) {
-                        ForEach(CaptionLanguage.allCases) { Text($0.rawValue).tag($0.rawValue) }
-                    }
+                }
+                Section("翻译") {
                     Picker("翻译引擎", selection: $translationEngineRaw) {
                         ForEach(TranslationEngine.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
@@ -1113,6 +1230,8 @@ struct ContentView: View {
                     }
                     Text("DeepL Free key 以 :fx 结尾自动走免费域名；无 key 时自动跳过走 Google。key 只存本机 Keychain。")
                         .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("位置与样式") {
                     Picker("字幕位置", selection: $positionRaw) {
                         ForEach(CaptionPosition.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
@@ -1201,8 +1320,7 @@ struct ContentView: View {
                 Button("好") { modelNotice = nil }
             } message: { Text(modelNotice ?? "") }
             .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成") { showSettings = false; applySettings(); retryModel() } }
+            .navigationBarTitleDisplayMode(.large)
         }
     }
 

@@ -26,6 +26,8 @@ final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, 
 
     /// 选中候选后回调：(直链, 请求头) -> 切到播放器播放
     var onPlayVideo: ((String, [String: String]) -> Void)?
+    var onFloatVideo: ((String, [String: String]) -> Void)?
+    var onFullscreenVideo: ((String, [String: String]) -> Void)?
 
     private(set) lazy var webView: WKWebView = makeWebView()
     private var observations: [NSKeyValueObservation] = []
@@ -102,7 +104,8 @@ final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, 
     func reload() { webView.reload() }
 
     /// 选中候选：暂停网页视频，收集 Referer + Cookie 后交给播放器
-    func play(_ video: SniffedVideo) {
+    enum PlayMode { case player, floating, fullscreen }
+    func play(_ video: SniffedVideo, mode: PlayMode = .player) {
         let pageURL = webView.url
         webView.evaluateJavaScript(
             "document.querySelectorAll('video').forEach(function(v){try{v.pause()}catch(e){}})",
@@ -124,7 +127,11 @@ final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, 
                     headers["Cookie"] = matched.map { "\($0.name)=\($0.value)" }
                         .joined(separator: "; ")
                 }
-                self.onPlayVideo?(video.url, headers)
+                switch mode {
+                case .player: self.onPlayVideo?(video.url, headers)
+                case .floating: self.onFloatVideo?(video.url, headers)
+                case .fullscreen: self.onFullscreenVideo?(video.url, headers)
+                }
             }
         }
     }
@@ -273,20 +280,39 @@ struct BrowserTabView: View {
             .sheet(isPresented: $showCandidates) {
                 NavigationStack {
                     List(vm.candidates) { video in
-                        Button {
-                            showCandidates = false
-                            vm.play(video)
-                        } label: {
+                        VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
                                 Image(systemName: video.isHLS ? "antenna.radiowaves.left.and.right" : "film")
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(.indigo)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(video.displayName).font(.footnote).lineLimit(1)
                                     Text(video.url).font(.caption2)
                                         .foregroundStyle(.secondary).lineLimit(1)
                                 }
                             }
+                            HStack(spacing: 8) {
+                                Button {
+                                    showCandidates = false
+                                    vm.play(video, mode: .floating)
+                                } label: {
+                                    Label("悬浮播放", systemImage: "pip.enter")
+                                }.buttonStyle(.bordered)
+                                Button {
+                                    showCandidates = false
+                                    vm.play(video, mode: .fullscreen)
+                                } label: {
+                                    Label("全屏播放", systemImage: "arrow.up.left.and.arrow.down.right")
+                                }.buttonStyle(.bordered)
+                                Button {
+                                    showCandidates = false
+                                    vm.play(video)
+                                } label: {
+                                    Label("字幕播放器", systemImage: "captions.bubble.fill")
+                                }.buttonStyle(.borderedProminent)
+                            }
+                            .font(.footnote).controlSize(.small)
                         }
+                        .padding(.vertical, 2)
                     }
                     .navigationTitle("选择视频")
                     .navigationBarTitleDisplayMode(.inline)
