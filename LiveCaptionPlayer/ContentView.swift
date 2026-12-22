@@ -291,21 +291,27 @@ struct ContentView: View {
                     let googleFirst = deeplFirst || translationEngineRaw
                         == TranslationEngine.googleFirst.rawValue
                     var seen = Set<UUID>()
-                    var pending: [(id: UUID, original: String)] = []
+                    var pending: [(id: UUID, original: String,
+                                   context: String?)] = []
                     func consider(id: UUID, original: String,
-                                  translated: String?) {
+                                  translated: String?,
+                                  context: String? = nil) {
                         guard seen.insert(id).inserted else { return }
                         if translated == nil && resolved[id] != original {
-                            pending.append((id, original))
+                            pending.append((id, original, context))
                         }
                     }
                     for line in captions.lines {
                         consider(id: line.id, original: line.original,
-                                 translated: line.translated)
+                                 translated: line.translated,
+                                 context: captions.translationContext(
+                                    for: line.id, original: line.original))
                     }
                     for entry in captions.debugLog where entry.source != "系统" {
                         consider(id: entry.id, original: entry.original,
-                                 translated: entry.translated)
+                                 translated: entry.translated,
+                                 context: captions.translationContext(
+                                    for: entry.id, original: entry.original))
                     }
                     // 翻译预取：按播放顺序只译未来 45 秒内的预识别句，
                     // 提前量自适应放大到 120s 时不白烧 DeepL 额度；
@@ -314,14 +320,17 @@ struct ContentView: View {
                         .sorted(by: { $0.start < $1.start })
                     where entry.start <= vm.currentTime + 45 {
                         consider(id: entry.id, original: entry.original,
-                                 translated: entry.translated)
+                                 translated: entry.translated,
+                                 context: captions.translationContext(
+                                    for: entry.id, original: entry.original))
                     }
                     for line in pending {
                         resolved[line.id] = line.original
                         var fallbackReason: String?
                         if deeplFirst {
                             let result = await DeepLTranslator.shared
-                                .translate(line.original)
+                                .translate(line.original,
+                                           context: line.context)
                             if let text = result.text {
                                 captions.applyTranslation(
                                     id: line.id, translated: text, source: "DeepL")

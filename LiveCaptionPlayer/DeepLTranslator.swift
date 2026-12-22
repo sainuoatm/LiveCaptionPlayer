@@ -11,9 +11,15 @@ actor DeepLTranslator {
     private var cooldownUntil: Date?
     private var consecutiveFailures = 0
 
-    func translate(_ text: String) async -> (text: String?, failure: String?) {
-        let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return (nil, "空文本") }
+    /// context：前文原文（不翻译、只供参考消歧），走 DeepL
+    /// 官方 context 参数；无前文时与旧请求完全一致
+    func translate(_ text: String,
+                   context: String? = nil) async -> (text: String?, failure: String?) {
+        let trimmedContext = context?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let textKey = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = textKey + "\u{1}" + (trimmedContext ?? "")
+        guard !textKey.isEmpty else { return (nil, "空文本") }
         guard let apiKey = DeepLKeychain.load(), !apiKey.isEmpty else {
             return (nil, "DeepL未填key")
         }
@@ -28,11 +34,15 @@ actor DeepLTranslator {
         req.timeoutInterval = 5
         req.setValue("DeepL-Auth-Key \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "text": [key],
+        var body: [String: Any] = [
+            "text": [textKey],
             "source_lang": "JA",
             "target_lang": "ZH-HANS",
-        ])
+        ]
+        if let trimmedContext, !trimmedContext.isEmpty {
+            body["context"] = trimmedContext
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0

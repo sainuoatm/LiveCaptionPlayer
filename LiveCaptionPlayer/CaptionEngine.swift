@@ -440,6 +440,12 @@ final class CaptionEngine: ObservableObject {
     private var prefetchInferRatioEMA: Double?
     /// 连续缓存命中段数（命中越多提前量放得越开，命中几乎零成本）
     private var cacheHitStreak = 0
+    /// 上一次 Haas 预识别实际窗口秒数（动态窗口，环境日志用）
+    private var lastHaasBatchSeconds: Double = 10
+    /// seek/起播后待降窗：跳到未缓存位置先回默认窗口（Haas 6s）
+    /// 快速出首句，缓存/预取重新领先后再动态拉大；
+    /// 若 seek 落点本身有缓存连中，领先已成立则不降窗
+    private var prefetchWarmupPending = true
     /// 自适应提前量：识别快自动扩大（基准×3，上限 120s）备足字幕+
     /// 翻译预取时间；识别慢自动收紧（基准×0.66，下限 15s）防落后
     /// 追赶式跳段；缓存连续命中再放大。翻译预取另有 45s 窗口限额度。
@@ -560,6 +566,9 @@ final class CaptionEngine: ObservableObject {
             ? "预识别=开/提前\(Int(prefetchAhead))s(自适应至\(Int(effectivePrefetchAhead))s)"
             : "预识别=关")
         parts.append("字幕缓存=\(captionCacheEnabled ? "开" : "关")")
+        if loadedModel == .haasStream {
+            parts.append("Haas窗=动态随领先量(上次\(Int(lastHaasBatchSeconds))s)")
+        }
         parts.append("翻译=\(translationEngineName)")
         parts.append("语言=\(language.rawValue)")
         parts.append("幻听过滤=\(hallucinationFilter ? "开" : "关")")
@@ -1426,6 +1435,7 @@ final class CaptionEngine: ObservableObject {
         heldPrefetch = nil
         loggedTimelineIds.removeAll()
         cacheHitStreak = 0
+        prefetchWarmupPending = true
         prefetchEpoch += 1
         prefetchTriggerCount += 1
         let trigger = prefetchTriggerCount
@@ -1544,7 +1554,11 @@ final class CaptionEngine: ObservableObject {
                 inferSeconds: $0.inferSeconds, contextUsed: $0.contextUsed,
                 windowStart: $0.windowStart) }
         let inSegment = captions.filter { $0.start >= segStart }
-        let lowQuality = forceLowQuality || heldPrefetch != nil
+        let heldInSegment = heldPrefetch.map {
+            $0.start >= segStart - CaptionCacheStore.segmentSeconds
+                && $0.start < segEnd
+        } ?? false
+        let lowQuality = forceLowQuality || heldInSegment
             || (inSegment.isEmpty && rms > 0.02 && segSeconds >= 5)
         CaptionCacheStore.shared.saveSegment(
             url: url, model: model.rawValue, language: language.rawValue,
@@ -1603,6 +1617,77 @@ final class CaptionEngine: ObservableObject {
         CaptionCacheStore.shared.totalBytes()
     }
 
+    /// Haas 预识别动态窗口（以 10 秒缓存段为单位）：
+    /// 窗口随缓存/预取领先量缩放——领先播放多少秒，窗口就拉到
+    /// 约多少秒（10 秒网格对齐），不是固定 30 秒。领先越多，
+    /// 一次 LiveSession 连续解码越长，上下文越完整；识别完再
+    /// 断句分配时间戳。两道收紧：①按推理速度 EMA 估算，
+    /// 预计推理时长不得吃掉领先量（留 5 秒缓冲），慢就缩小；
+    /// ②不越过已有可用缓存段（不重复识别/覆盖好缓存），
+    /// 也不跑出预识别目标太远。安全上限 90 秒（内存/seek 浪费）。
+    /// 缓存仍按 10 秒段落盘，旧缓存格式完全兼容。
+    private func dynamicHaasBatchSegments(segStart: Double,
+                                          nowPlaying: Double,
+                                          target: Double,
+                                          cacheStreak: Int,
+                                          url: URL) -> Int {
+        guard loadedModel == .haasStream else { return 1 }
+        let lead = max(segStart - nowPlaying, 0)
+        var desired = max(1, Int(lead / CaptionCacheStore.segmentSeconds))
+        // 刚连着命中多段缓存说明缓存进度跑在前面，窗口再放一档
+        if cacheStreak >= 3 { desired += 1 }
+        // 推理速度收紧：预计推理 <= 领先量-5（至少容一档 10 秒）
+        let ratio = prefetchInferRatioEMA ?? 0.35
+        while desired > 1,
+              Double(desired) * CaptionCacheStore.segmentSeconds * ratio
+                > max(lead - 5, CaptionCacheStore.segmentSeconds) {
+            desired -= 1
+        }
+        // 不跑出目标太远（允许越过目标一档，与音频预取一致）
+        let maxByTarget = max(1, Int(((target + CaptionCacheStore.segmentSeconds
+            - segStart) / CaptionCacheStore.segmentSeconds).rounded(.up)))
+        desired = min(desired, maxByTarget, 9)
+        // 不越过已有可用缓存段：低质量且提前量充足的段可一并重识别
+        if captionCacheEnabled, let model = cacheModel, desired > 1 {
+            for i in 1..<desired {
+                let start = segStart + Double(i)
+                    * CaptionCacheStore.segmentSeconds
+                if let cached = CaptionCacheStore.shared.segment(
+                    url: url, model: model.rawValue,
+                    language: language.rawValue, segmentStart: start),
+                   !(cached.lowQuality && start > nowPlaying + 20) {
+                    desired = i
+                    break
+                }
+            }
+        }
+        return max(desired, 1)
+    }
+
+    /// 翻译前文上下文：本句之前最近两句原文（时间线优先，
+    /// 实时句用调试日志顺序），供 DeepL context 参数参考，
+    /// 帮助代词/省略/专名连贯；本句本身不进上下文。
+    func translationContext(for id: UUID,
+                            original: String? = nil) -> String? {
+        var previous: [String] = []
+        // 显示行 id 与时间线条目 id 不同，按原文兜底定位
+        let timelineIdx = timeline.firstIndex(where: { $0.id == id })
+            ?? original.flatMap { text in
+                timeline.lastIndex(where: { $0.original == text })
+            }
+        if let idx = timelineIdx {
+            previous = timeline[..<idx].suffix(2).map(\.original)
+        } else if let idx = debugLog.firstIndex(where: { $0.id == id }) {
+            previous = debugLog[..<idx]
+                .filter { $0.source != "系统" }
+                .suffix(2).map(\.original)
+        }
+        let joined = previous.joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !joined.isEmpty else { return nil }
+        return String(joined.suffix(120))
+    }
+
     /// 预识别单循环：同一视频只有一个循环在跑。
     /// seek/重复触发只更新 prefetchFrom/coveredUntil 并自增 epoch，
     /// 正在读取的段不取消、读完按 epoch 丢弃结果后跳到新目标；
@@ -1617,7 +1702,7 @@ final class CaptionEngine: ObservableObject {
         var segmentRetries = 0
         // 下一段音频并行预取：识别当前段时后台取下一段音频，
         // 识别（单模型实例）仍串行，取音频与识别重叠省等待
-        var nextAudio: (segStart: Double, epoch: Int,
+        var nextAudio: (segStart: Double, segEnd: Double, epoch: Int,
                         task: Task<([Float], String), Error>)?
         while loopId == prefetchLoopId, !Task.isCancelled {
             // 开关关/已失败/已到片尾时不退出循环：seek 或重新打开开关后
@@ -1634,6 +1719,7 @@ final class CaptionEngine: ObservableObject {
                 logTimelineDecision("预识别落后播放 \(String(format: "%.0f", nowPlaying - coveredUntil))s，跳过过期段 \(String(format: "%.0f", coveredUntil))→\(String(format: "%.0f", nowPlaying))s 追赶")
                 coveredUntil = nowPlaying
                 prefetchFrom = nowPlaying
+                prefetchWarmupPending = true
             }
             let target = videoTimeProvider() + effectivePrefetchAhead
             if coveredUntil >= target {
@@ -1663,6 +1749,8 @@ final class CaptionEngine: ObservableObject {
                     insertCachedSegment(cached)
                     coveredUntil = segEnd
                     cacheHitStreak += 1
+                    // 缓存连中说明领先已成立，不必再降窗热身
+                    if cacheHitStreak >= 2 { prefetchWarmupPending = false }
                     if cached.isFinal { prefetchFinished = true }
                     continue
                 }
@@ -1674,14 +1762,36 @@ final class CaptionEngine: ObservableObject {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
             }
+            let streakAtMiss = cacheHitStreak
             cacheHitStreak = 0
             do {
                 guard let url = prefetchURL else {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     continue
                 }
+                // 动态窗口：Haas 按领先量拉大（见 dynamicHaasBatchSegments），
+                // 其它模型保持 10 秒段。batchEnd 为本次识别范围，
+                // 缓存仍逐 10 秒段落盘。
+                // seek 到未缓存位置：先降回默认窗口热身（领先不足时），
+                // 本段识别完即解除，之后随领先量动态拉大
+                let warmupActive = prefetchWarmupPending
+                    && loadedModel == .haasStream
+                    && segStart - nowPlaying < 20 && streakAtMiss < 2
+                let batchSegments = warmupActive ? 1
+                    : dynamicHaasBatchSegments(
+                        segStart: segStart, nowPlaying: nowPlaying,
+                        target: target, cacheStreak: streakAtMiss, url: url)
+                if warmupActive {
+                    logTimelineDecision("Haas seek降窗热身：默认窗口 \(String(format: "%.0f", effectiveWindowSeconds))s @\(String(format: "%.0f", segStart))s（未缓存落点，领先后再拉大）")
+                }
+                let batchEnd = segStart + Double(batchSegments)
+                    * CaptionCacheStore.segmentSeconds
+                if loadedModel == .haasStream {
+                    lastHaasBatchSeconds = batchEnd - segStart
+                    logTimelineDecision("Haas动态窗口 \(Int(batchEnd - segStart))s（领先 \(Int(max(segStart - nowPlaying, 0)))s，推理比 \(String(format: "%.2f", prefetchInferRatioEMA ?? -1))，缓存连中 \(streakAtMiss) 段）@\(String(format: "%.0f", segStart))s")
+                }
                 addSystemLog(key: "prefetch-reading-\(loopId)-\(epoch)",
-                             message: "[预识别读取中：\(String(format: "%.1f", segStart))-\(String(format: "%.1f", segEnd))s 音频]")
+                             message: "[预识别读取中：\(String(format: "%.1f", segStart))-\(String(format: "%.1f", batchEnd))s 音频]")
                 let fetchAudio: @Sendable (Double, Double) async throws
                     -> ([Float], String) = { [hlsSource, prefetchOptions] from, to in
                     if let hlsSource {
@@ -1695,13 +1805,21 @@ final class CaptionEngine: ObservableObject {
                 let (samples, path): ([Float], String)
                 if let pendingAudio = nextAudio,
                    pendingAudio.segStart == segStart,
+                   pendingAudio.segEnd >= batchEnd,
                    pendingAudio.epoch == epoch {
                     nextAudio = nil
-                    (samples, path) = try await pendingAudio.task.value
+                    let (fetched, fetchedPath) =
+                        try await pendingAudio.task.value
+                    // 预取范围可能比本次动态窗口大：截到本次窗口
+                    let wanted = Int((batchEnd - segStart)
+                        * Double(sampleRate))
+                    samples = fetched.count > wanted
+                        ? Array(fetched.prefix(wanted)) : fetched
+                    path = fetchedPath
                 } else {
                     nextAudio?.task.cancel()
                     nextAudio = nil
-                    (samples, path) = try await fetchAudio(segStart, segEnd)
+                    (samples, path) = try await fetchAudio(segStart, batchEnd)
                 }
                 if hlsSource != nil { hlsPipelineActive = true }
                 // 读取期间 seek/换视频：结果丢弃，coveredUntil 已被新触发
@@ -1718,20 +1836,24 @@ final class CaptionEngine: ObservableObject {
                     continue
                 }
                 let segSeconds = Double(samples.count) / Double(sampleRate)
-                // 并行预取下一段音频（缓存命中段不取；不跑太远），
-                // 与本段识别重叠；seek 后 epoch 不符自动丢弃
-                let nextStart = segEnd
+                // 并行预取下一批音频（缓存命中段不取；不跑太远），
+                // 与本批识别重叠；下一批窗口随领先量还会变大，
+                // 预取范围按本批+2 段估，届时截取使用；
+                // seek 后 epoch 不符自动丢弃
+                let nextStart = batchEnd
                 let nextCached = captionCacheEnabled && cacheModel != nil
                     && CaptionCacheStore.shared.segment(
                         url: url, model: cacheModel!.rawValue,
                         language: language.rawValue,
                         segmentStart: nextStart) != nil
-                if !nextCached, segSeconds >= 9, nextStart < target + 10 {
-                    nextAudio = (nextStart, epoch, Task.detached(
-                        priority: .utility) {
-                        try await fetchAudio(
-                            nextStart,
-                            nextStart + CaptionCacheStore.segmentSeconds)
+                let batchSeconds = batchEnd - segStart
+                if !nextCached, segSeconds >= batchSeconds - 1,
+                   nextStart < target + 10 {
+                    let prefetchEnd = nextStart + Double(batchSegments + 2)
+                        * CaptionCacheStore.segmentSeconds
+                    nextAudio = (nextStart, prefetchEnd, epoch,
+                                 Task.detached(priority: .utility) {
+                        try await fetchAudio(nextStart, prefetchEnd)
                     })
                 }
                 var segmentSkippedExpired = false
@@ -1742,8 +1864,11 @@ final class CaptionEngine: ObservableObject {
                 // 才能跟上播放；快模型保持 4s 窗/2s 步进的细粒度时间戳
                 let slowModel = isSlowModel
                 // 慢模型窗口即段长（手动可调，默认设置 4s 时建议调到 10s 整段）
-                // Haas流式：整段 10s 一次 LiveSession 流式解码，phrases 自带时间戳
-                let chunkSeconds = loadedModel == .haasStream
+                // Haas流式：整批（动态窗口）一次 LiveSession 连续流式
+                // 解码，phrases 自带时间戳，识别后断句分配上屏时间
+                // 热身段按默认窗口（6s）分块识别，首块结果先入
+                // 时间线出首句；正常批次整批连续解码
+                let chunkSeconds = loadedModel == .haasStream && !warmupActive
                     ? segSeconds : min(effectiveWindowSeconds, segSeconds)
                 let chunkStep = (slowModel || loadedModel == .haasStream)
                     ? chunkSeconds : stepSeconds
@@ -1884,20 +2009,41 @@ final class CaptionEngine: ObservableObject {
                     offset += chunkStep
                 }
                 if let held = heldPrefetch,
-                   segStart + segSeconds > held.end + effectiveWindowSeconds {
-                    flushHeldPrefetch(reason: "等满一窗无续句")
+                   segStart + segSeconds > held.end + 6 {
+                    flushHeldPrefetch(reason: "后续无续句")
                 }
                 if loopId == prefetchLoopId, epoch == prefetchEpoch {
-                    // 段网格对齐推进；不足 9s 视为片尾段
-                    coveredUntil = segSeconds >= 9
-                        ? segEnd : segStart + segSeconds
-                    if segSeconds < 9 { prefetchFinished = true }
-                    let rms = sqrt(samples.reduce(Float(0)) { $0 + $1 * $1 }
-                                   / Float(max(samples.count, 1)))
-                    saveSegmentToCache(
-                        segStart: segStart, segSeconds: segSeconds, rms: rms,
-                        isFinal: segSeconds < 9,
-                        forceLowQuality: segmentSkippedExpired)
+                    // 段网格对齐推进；音频不足整批视为片尾
+                    let reachedEnd = segSeconds >= batchSeconds - 1
+                    if warmupActive { prefetchWarmupPending = false }
+                    coveredUntil = reachedEnd
+                        ? batchEnd : segStart + segSeconds
+                    if !reachedEnd { prefetchFinished = true }
+                    // 缓存兼容：整批结果逐 10 秒段落盘（旧格式不变），
+                    // 每段 RMS/片尾标记按该段音频单独算
+                    var subStart = segStart
+                    while subStart < batchEnd {
+                        let subSeconds = min(
+                            CaptionCacheStore.segmentSeconds,
+                            max(segStart + segSeconds - subStart, 0))
+                        let sIdx = max(Int((subStart - segStart)
+                            * Double(sampleRate)), 0)
+                        let eIdx = min(sIdx + Int(subSeconds
+                            * Double(sampleRate)), samples.count)
+                        let slice = eIdx > sIdx
+                            ? samples[sIdx..<eIdx] : samples[0..<0]
+                        let rms = sqrt(slice.reduce(Float(0)) {
+                            $0 + $1 * $1
+                        } / Float(max(slice.count, 1)))
+                        saveSegmentToCache(
+                            segStart: subStart, segSeconds: subSeconds,
+                            rms: rms,
+                            isFinal: !reachedEnd
+                                && subStart + CaptionCacheStore.segmentSeconds
+                                    >= batchEnd,
+                            forceLowQuality: segmentSkippedExpired)
+                        subStart += CaptionCacheStore.segmentSeconds
+                    }
                 }
             } catch {
                 // 过期循环/epoch 已变（seek/换视频）或任务被取消：
@@ -2863,8 +3009,20 @@ final class CaptionEngine: ObservableObject {
                         text: whole, start: 0,
                         end: Double(chunk.count) / Double(sampleRate))]
                 }
-                logRawTranscribe("Haas流式 phrases=\(live.phrases.count) 文本=「\(String(live.text.prefix(60)))」 infer=\(String(format: "%.2f", infer))s")
-                return (segments, infer, false)
+                // 断句整理：按起始时间排序，时间戳夹回窗口范围，
+                // 到点由时间线按 start 上屏（大窗口不整段挂屏）
+                let chunkSeconds = Double(chunk.count) / Double(sampleRate)
+                segments = segments
+                    .map { seg in
+                        var seg = seg
+                        seg.start = min(max(seg.start, 0), chunkSeconds)
+                        seg.end = min(max(seg.end, seg.start), chunkSeconds)
+                        return seg
+                    }
+                    .sorted { $0.start < $1.start }
+                logRawTranscribe("Haas流式 窗口=\(String(format: "%.0f", chunkSeconds))s phrases=\(live.phrases.count) 断句=\(segments.count) 文本=「\(String(live.text.prefix(60)))」 infer=\(String(format: "%.2f", infer))s")
+                // 整批连续解码自带上下文（大窗口尤其），日志如实标注
+                return (segments, infer, chunkSeconds > 10.5)
             } catch {
                 logRawTranscribe("Haas流式识别抛错：\(error)", force: true)
                 return nil
