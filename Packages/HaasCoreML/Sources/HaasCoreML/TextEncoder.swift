@@ -192,9 +192,19 @@ private struct CharsMap {
         guard trieSize % 4 == 0, 4 + trieSize <= bytes.count else {
             throw HaasError.unsupported("malformed normalisation table")
         }
-        units = stride(from: 4, to: 4 + trieSize, by: 4).map { i in
-            UInt32(bytes[i]) | UInt32(bytes[i + 1]) << 8 | UInt32(bytes[i + 2]) << 16 | UInt32(bytes[i + 3]) << 24
+        // Subly local patch: split expression (CI compiler type-check timeout)
+        var parsed: [UInt32] = []
+        parsed.reserveCapacity(trieSize / 4)
+        var i = 4
+        while i < 4 + trieSize {
+            let b0 = UInt32(bytes[i])
+            let b1 = UInt32(bytes[i + 1]) << 8
+            let b2 = UInt32(bytes[i + 2]) << 16
+            let b3 = UInt32(bytes[i + 3]) << 24
+            parsed.append(b0 | b1 | b2 | b3)
+            i += 4
         }
+        units = parsed
         strings = Array(bytes[(4 + trieSize)...])
     }
 
