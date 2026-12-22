@@ -112,12 +112,19 @@ struct ContentView: View {
             BrowserTabView(vm: browser)
                 .tabItem { Label("浏览器", systemImage: "safari.fill") }
                 .tag(1)
+            EmbyTabView { url, headers in
+                selectedTab = 0
+                urlText = url
+                play(url, headers: headers)
+            }
+                .tabItem { Label("Emby", systemImage: "server.rack") }
+                .tag(2)
             filesTab
                 .tabItem { Label("文件", systemImage: "folder.fill") }
-                .tag(2)
+                .tag(3)
             settingsTab
                 .tabItem { Label("设置", systemImage: "gearshape.fill") }
-                .tag(3)
+                .tag(4)
         }
         .tint(.indigo)
         .onChange(of: settingsSignature) { _, _ in applySettings() }
@@ -700,7 +707,7 @@ struct ContentView: View {
             Picker("识别语言", selection: $languageRaw) {
                 ForEach(CaptionLanguage.allCases) { Text($0.rawValue).tag($0.rawValue) }
             }
-            Button { selectedTab = 3 } label: { Label("更多字幕设置", systemImage: "gearshape") }
+            Button { selectedTab = 4 } label: { Label("更多字幕设置", systemImage: "gearshape") }
         } label: {
             Image(systemName: captionsOn ? "captions.bubble.fill" : "captions.bubble")
         }
