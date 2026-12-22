@@ -189,6 +189,8 @@ struct ContentView: View {
                 // 规则（花花 2026-12-21）：Google 译文回来才上屏译文，原文可先显示；
                 // Google 失败/超时/限流才用苹果兜底一次，不再二次替换，画面不跳。
                 var resolved: [UUID: String] = [:]
+                // draft 苹果兜底已尝试的原文（失败不反复重试，draft 变了再试）
+                var draftAppleAttempted: String?
                 while !Task.isCancelled {
                     let deeplFirst = translationEngineRaw
                         == TranslationEngine.deeplFirst.rawValue
@@ -245,6 +247,16 @@ struct ContentView: View {
                             captions.applyTranslation(id: line.id,
                                                       translated: response.targetText,
                                                       source: src)
+                        }
+                    }
+                    // draft 增量翻译苹果兜底：仅苹果模式，或 Google
+                    // 失败/冷却时引擎把 draft 交到这里（节流在引擎侧）
+                    if let draft = captions.draftAppleFallbackSource(),
+                       draft != draftAppleAttempted {
+                        draftAppleAttempted = draft
+                        if let response = try? await session.translate(draft) {
+                            captions.applyDraftTranslation(
+                                response.targetText, for: draft)
                         }
                     }
                     if resolved.count > 1000 { resolved.removeAll() }
@@ -349,16 +361,30 @@ struct ContentView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                         .transition(.opacity)
                     }
-                    // Haas 流式 draft 暂定文本小字预览（未定稿、不翻译）
+                    // Haas 流式 draft 小字预览：日语暂定文本 + 增量译文
+                    // （Google/苹果节流翻译，定稿后正式字幕替换）
                     if !captions.streamDraft.isEmpty {
-                        Text(captions.streamDraft)
-                            .font(.system(size: max(fontSize - 6, 10)))
-                            .foregroundStyle(.white.opacity(0.6))
-                            .lineLimit(2).minimumScaleFactor(0.7)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 8).padding(.vertical, 2)
-                            .background(Color.black.opacity(captionOpacity * 0.7))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        VStack(spacing: 1) {
+                            if displayMode != .chineseOnly
+                                || captions.streamDraftTranslation.isEmpty {
+                                Text(captions.streamDraft)
+                                    .font(.system(size: max(fontSize - 6, 10)))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .lineLimit(2).minimumScaleFactor(0.7)
+                            }
+                            if displayMode != .originalOnly,
+                               !captions.streamDraftTranslation.isEmpty {
+                                Text(captions.streamDraftTranslation)
+                                    .font(.system(size: max(fontSize - 4, 11),
+                                                  weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .lineLimit(2).minimumScaleFactor(0.7)
+                            }
+                        }
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 8).padding(.vertical, 2)
+                        .background(Color.black.opacity(captionOpacity * 0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }
                 // 换句淡入淡出平滑过渡（配合最短显示 2 秒，不闪换）
@@ -1173,6 +1199,7 @@ struct ContentView: View {
         captions.contextEnabled = contextOn
         captions.translationEngineName = translationEngineRaw
         captions.displayModeName = displayModeRaw
+        captions.draftTranslationSettingsChanged()
         captions.logEnvironmentChange()
         captions.resumePrefetchIfNeeded()
     }

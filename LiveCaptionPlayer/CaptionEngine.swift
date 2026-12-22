@@ -259,20 +259,142 @@ final class CaptionEngine: ObservableObject {
     /// HLS 分片喂实时任务（预识别关 + tap 无 PCM 时跟随播放位置喂音频）
     private var hlsRealtimeTask: Task<Void, Never>?
     private var hlsFedUntil: Double?
-    /// 流式暂定文本（draft，未定稿，不翻译，定稿后走正常上屏+翻译）
+    /// 流式暂定文本（draft，未定稿；增量翻译走 Google/苹果小字预览，
+    /// 定稿后由正式句的 DeepL/Google/苹果翻译替换）
     @Published private(set) var streamDraft = ""
+    /// draft 增量译文（小字预览，不消耗 DeepL 额度）
+    @Published private(set) var streamDraftTranslation = ""
     private var streamDraftExpiry: Task<Void, Never>?
+    private var draftTranslationTask: Task<Void, Never>?
+    private var draftTranslationGeneration = 0
+    /// 上次 draft 翻译请求的原文与时刻（节流：约 1 秒一次，
+    /// 文本增长 ≥6 字或句末标点出现时提前）
+    private var lastDraftTranslationSource: String?
+    private var lastDraftTranslationAt: Date?
+    /// 当前 streamDraftTranslation 对应的原文（判断译文是否已跟上 draft）
+    private var streamDraftTranslationFor: String?
+    /// 待苹果翻译兜底的 draft 原文（仅苹果模式，或 Google 失败时由
+    /// ContentView 的 translationTask 领取翻译）
+    private var draftAppleFallback: String?
 
     /// draft 预览过期清除：无新 draft 2.5 秒后消失（暂停/片尾/静音残留）
     private func setStreamDraft(_ draft: String) {
-        if draft != streamDraft { streamDraft = draft }
+        let changed = draft != streamDraft
+        if changed { streamDraft = draft }
         streamDraftExpiry?.cancel()
-        guard !draft.isEmpty else { return }
+        guard !draft.isEmpty else {
+            clearDraftTranslation()
+            return
+        }
         streamDraftExpiry = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard !Task.isCancelled else { return }
             self?.streamDraft = ""
+            self?.clearDraftTranslation()
         }
+        if changed { scheduleDraftTranslation(draft) }
+    }
+
+    private func clearDraftTranslation() {
+        draftTranslationTask?.cancel()
+        draftTranslationTask = nil
+        draftTranslationGeneration += 1
+        streamDraftTranslation = ""
+        streamDraftTranslationFor = nil
+        draftAppleFallback = nil
+        lastDraftTranslationSource = nil
+        lastDraftTranslationAt = nil
+    }
+
+    /// 翻译引擎/显示模式变更后，按新设置重排当前 draft 的增量翻译
+    func draftTranslationSettingsChanged() {
+        draftTranslationTask?.cancel()
+        draftTranslationGeneration += 1
+        draftAppleFallback = nil
+        lastDraftTranslationSource = nil
+        lastDraftTranslationAt = nil
+        if streamDraft.isEmpty {
+            streamDraftTranslation = ""
+            streamDraftTranslationFor = nil
+        } else {
+            scheduleDraftTranslation(streamDraft)
+        }
+    }
+
+    /// draft 增量翻译：节流约 1 秒一次（增长 ≥6 字/句末标点提前到
+    /// 0.15 秒防抖后发），新 draft 取消旧请求、旧结果按代次丢弃。
+    /// 只用 Google（免费）或苹果兜底，不碰 DeepL 额度；定稿句仍走
+    /// 原有 DeepL 优先管线正式翻译并替换小字预览。
+    private func scheduleDraftTranslation(_ draft: String) {
+        guard language.needsTranslation,
+              displayModeName != CaptionDisplayMode.originalOnly.rawValue
+        else {
+            clearDraftTranslation()
+            return
+        }
+        // 1 字 draft 多为噪声，等长一点再译（旧译文先留着防闪烁）
+        guard draft.count >= 2 else { return }
+        guard draft != lastDraftTranslationSource,
+              draft != streamDraftTranslationFor else { return }
+        let now = Date()
+        let since = lastDraftTranslationAt.map { now.timeIntervalSince($0) }
+        let growth = draft.count - (lastDraftTranslationSource?.count ?? 0)
+        let sentenceEnd = draft.last.map { "。！？!?…".contains($0) } ?? false
+        let delay: Double
+        if since == nil || growth >= 6 || sentenceEnd || (since ?? 0) >= 1 {
+            delay = 0.15
+        } else {
+            delay = max(0.15, 1 - (since ?? 0))
+        }
+        draftTranslationGeneration += 1
+        let generation = draftTranslationGeneration
+        draftTranslationTask?.cancel()
+        draftTranslationTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self,
+                  generation == self.draftTranslationGeneration,
+                  draft == self.streamDraft else { return }
+            self.lastDraftTranslationSource = draft
+            self.lastDraftTranslationAt = Date()
+            // 仅苹果（离线）模式不走 Google，交给苹果会话翻译
+            if self.translationEngineName == "仅苹果（离线）" {
+                self.draftAppleFallback = draft
+                return
+            }
+            let result = await GoogleTranslator.shared.translate(draft)
+            guard !Task.isCancelled,
+                  generation == self.draftTranslationGeneration,
+                  draft == self.streamDraft else { return }
+            if let text = result.text {
+                self.streamDraftTranslation = text
+                self.streamDraftTranslationFor = draft
+                self.draftAppleFallback = nil
+                self.addSystemLog(
+                    key: "draft-translation",
+                    message: "[draft 增量翻译已启用：Google 节流约1s/次小字预览，定稿后正式翻译替换]")
+            } else {
+                // Google 失败/冷却：苹果兜底一次（ContentView 领取）
+                self.draftAppleFallback = draft
+            }
+        }
+    }
+
+    /// ContentView 苹果翻译会话领取待兜底的 draft（已译/已过期返回 nil）
+    func draftAppleFallbackSource() -> String? {
+        guard let draft = draftAppleFallback, draft == streamDraft,
+              streamDraftTranslationFor != draft else { return nil }
+        return draft
+    }
+
+    /// 苹果兜底译文回填（draft 已变化则丢弃，防旧译文盖新句）
+    func applyDraftTranslation(_ text: String, for source: String) {
+        guard source == streamDraft, !text.isEmpty else { return }
+        streamDraftTranslation = text
+        streamDraftTranslationFor = source
+        draftAppleFallback = nil
+        addSystemLog(
+            key: "draft-translation",
+            message: "[draft 增量翻译已启用：苹果兜底小字预览，定稿后正式翻译替换]")
     }
     private var loadedModel: WhisperModel?
     /// 最近一个已加载模型的实例缓存：切回时秒切（内存只保留一个旧的）
@@ -568,6 +690,7 @@ final class CaptionEngine: ObservableObject {
         haasCommittedCount = 0
         streamDraftExpiry?.cancel()
         streamDraft = ""
+        clearDraftTranslation()
     }
 
     /// 加载 Haas 官方 CoreML 流式模型（int8，神经引擎）。
@@ -2707,8 +2830,8 @@ final class CaptionEngine: ObservableObject {
     }
 
     /// Haas 流式实时路径：持久 LiveSession 增量喂 PCM（约 0.8s 延迟），
-    /// committed phrases 走正常待显示队列+翻译；openText 为 draft 暂定文本，
-    /// 只作小字预览不上翻译管线，定稿后由 committed 句替换。
+    /// committed phrases 走正常待显示队列+正式翻译；openText 为 draft
+    /// 暂定文本，小字预览并增量翻译（Google/苹果），定稿后替换。
     private func processHaasStreamOnce() async {
         guard let haas else { return }
         lock.lock()
