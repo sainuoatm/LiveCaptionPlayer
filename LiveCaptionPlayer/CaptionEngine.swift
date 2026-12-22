@@ -396,7 +396,22 @@ final class CaptionEngine: ObservableObject {
             key: "draft-translation",
             message: "[draft 增量翻译已启用：苹果兜底小字预览，定稿后正式翻译替换]")
     }
-    private var loadedModel: WhisperModel?
+    private var loadedModel: WhisperModel? {
+        didSet {
+            // 换模型：旧模型预识别/缓存字幕自动失效，从当前位置按
+            // 新模型重建时间线（缓存按模型分文件，不会误读旧结果）
+            guard let model = loadedModel, model != oldValue,
+                  prefetchEnabled, let asset = prefetchAsset else { return }
+            let headers = prefetchOptions["AVURLAssetHTTPHeaderFieldsKey"]
+                as? [String: String] ?? [:]
+            startPrefetch(asset: asset, from: videoTimeProvider(),
+                          headers: headers, force: true)
+        }
+    }
+    /// 设置里选中的模型（加载完成前缓存查找用它，缓存命中不等模型）
+    var selectedModel: WhisperModel?
+    /// 字幕缓存开关（默认开；关则不读不写持久缓存）
+    var captionCacheEnabled = true
     /// 最近一个已加载模型的实例缓存：切回时秒切（内存只保留一个旧的）
     private var cachedWhisper: (model: WhisperModel, kit: WhisperKit)?
     private var cachedSherpa: (model: WhisperModel, rec: SherpaOnnxOfflineRecognizer)?
@@ -417,10 +432,31 @@ final class CaptionEngine: ObservableObject {
     var videoTimeProvider: () -> Double = { 0 }
     private var pending: [(line: CaptionLine, release: Date, chunkEndWall: Date)] = []
 
-    // MARK: - 预识别（点播提前识别，字幕与语音同步上屏）
+    // MARK: - 预识别（默认开，点播提前识别，字幕与语音同步上屏）
     var prefetchEnabled = true
-    /// 提前量（秒）：15/30/60
+    /// 提前量基准（秒）：15/30/60，实际提前量在此基础上自适应
     var prefetchAhead: Double = 30
+    /// 预识别推理速度 EMA（推理秒/音频秒，越小越快）
+    private var prefetchInferRatioEMA: Double?
+    /// 连续缓存命中段数（命中越多提前量放得越开，命中几乎零成本）
+    private var cacheHitStreak = 0
+    /// 自适应提前量：识别快自动扩大（基准×3，上限 120s）备足字幕+
+    /// 翻译预取时间；识别慢自动收紧（基准×0.66，下限 15s）防落后
+    /// 追赶式跳段；缓存连续命中再放大。翻译预取另有 45s 窗口限额度。
+    var effectivePrefetchAhead: Double {
+        var factor = 1.0
+        if let ratio = prefetchInferRatioEMA {
+            if ratio < 0.25 { factor = 3 }
+            else if ratio < 0.5 { factor = 2 }
+            else if ratio > 0.9 { factor = 0.66 }
+        }
+        if cacheHitStreak >= 3 { factor = max(factor, 4) }
+        return min(max(prefetchAhead * factor, 15), 120)
+    }
+    /// 缓存查找用的模型标识（加载中用选中模型，命中不等模型就绪）
+    private var cacheModel: WhisperModel? {
+        loadedModel ?? selectedModel ?? activeModel
+    }
     @Published private(set) var timeline: [TimedCaption] = []
     private var prefetchTask: Task<Void, Never>?
     private var prefetchAsset: AVURLAsset?
@@ -520,7 +556,10 @@ final class CaptionEngine: ObservableObject {
         parts.append("模型=\(loadedModel?.shortName ?? "未加载")")
         parts.append("窗口=\(String(format: "%.1f", effectiveWindowSeconds))s")
         parts.append("步进=\(String(format: "%.1f", stepSeconds))s")
-        parts.append(prefetchEnabled ? "预识别=开/提前\(Int(prefetchAhead))s" : "预识别=关")
+        parts.append(prefetchEnabled
+            ? "预识别=开/提前\(Int(prefetchAhead))s(自适应至\(Int(effectivePrefetchAhead))s)"
+            : "预识别=关")
+        parts.append("字幕缓存=\(captionCacheEnabled ? "开" : "关")")
         parts.append("翻译=\(translationEngineName)")
         parts.append("语言=\(language.rawValue)")
         parts.append("幻听过滤=\(hallucinationFilter ? "开" : "关")")
@@ -1343,7 +1382,8 @@ final class CaptionEngine: ObservableObject {
     /// 同一视频重复触发（续播 seek、手动 seek、设置变更）只更新目标位置，
     /// 不取消正在读取的段；换视频才取消旧循环。
     func startPrefetch(asset: AVURLAsset, from: Double,
-                       headers: [String: String] = [:]) {
+                       headers: [String: String] = [:],
+                       force: Bool = false) {
         prefetchAsset = asset
         prefetchURL = asset.url
         // AVURLAsset 没有公开 options 属性，请求头由播放器显式传入
@@ -1367,7 +1407,7 @@ final class CaptionEngine: ObservableObject {
         // （prefetchFinished）或失败、或 reset() 已清时间线时，
         // 必须重新触发并清状态，否则全程退回实时（真机日志：
         // 重播报「已到片尾」后预识别再没起来）
-        if sameVideo, prefetchLoopRunning, abs(from - prefetchFrom) < 1.5,
+        if !force, sameVideo, prefetchLoopRunning, abs(from - prefetchFrom) < 1.5,
            coveredUntil > from, !prefetchFinished, !prefetchFailed,
            !timeline.isEmpty {
             prefetchTriggerCount += 1
@@ -1385,9 +1425,13 @@ final class CaptionEngine: ObservableObject {
         shownTimelineId = nil
         heldPrefetch = nil
         loggedTimelineIds.removeAll()
+        cacheHitStreak = 0
         prefetchEpoch += 1
         prefetchTriggerCount += 1
         let trigger = prefetchTriggerCount
+        // seek/重播快速重建：先把缓存段同步载入时间线，当前句立刻
+        // 可上屏、译文一并就绪，不等预识别循环逐段推进
+        if prefetchEnabled { preloadCachedTimeline(from: from) }
         guard prefetchEnabled else {
             addSystemLog(key: "prefetch-trigger-\(trigger)",
                          message: "[预识别未触发：设置开关关闭（from=\(String(format: "%.1f", from))s）]")
@@ -1397,7 +1441,7 @@ final class CaptionEngine: ObservableObject {
             // 单循环已在跑：只更新目标位置，正在读的段读完后按 epoch 丢弃，
             // 绝不 cancel（取消正是 -11838/CancellationError 的来源）
             addSystemLog(key: "prefetch-trigger-\(trigger)",
-                         message: "[预识别已更新目标#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(prefetchAhead))s（单循环继续，不取消正在读取的段）]")
+                         message: "[预识别已更新目标#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(effectivePrefetchAhead))s(自适应)（单循环继续，不取消正在读取的段）]")
             return
         }
         if prefetchLoopRunning {
@@ -1410,7 +1454,7 @@ final class CaptionEngine: ObservableObject {
         prefetchLoopRunning = true
         // 触发即记日志，绝不静默：后续启用/失败/等待原因都会再记
         addSystemLog(key: "prefetch-trigger-\(trigger)",
-                     message: "[预识别已触发#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(prefetchAhead))s 窗口=\(String(format: "%.0f", effectiveWindowSeconds))s 模型=\(loadedModel?.shortName ?? "未加载") 模型就绪=\(isReady) 字幕开=\(enabled) url=\(asset.url.lastPathComponent)]")
+                     message: "[预识别已触发#\(trigger)：from=\(String(format: "%.1f", from))s 提前量=\(Int(effectivePrefetchAhead))s(自适应) 窗口=\(String(format: "%.0f", effectiveWindowSeconds))s 模型=\(loadedModel?.shortName ?? "未加载") 模型就绪=\(isReady) 字幕开=\(enabled) url=\(asset.url.lastPathComponent)]")
         // 独立非结构化任务存放在引擎里，不随 SwiftUI 视图生命周期取消；
         // 模型未就绪时循环内等待，不取消后重触发
         prefetchTask = Task.detached(priority: .utility) { [weak self] in
@@ -1430,6 +1474,135 @@ final class CaptionEngine: ObservableObject {
         startPrefetch(asset: asset, from: videoTimeProvider(), headers: headers)
     }
 
+    // MARK: - 字幕缓存（预识别结果持久化，重播/seek 命中直接上屏）
+
+    /// 把 from 起自适应提前量内的缓存段载入时间线（seek 秒上屏）
+    private func preloadCachedTimeline(from: Double) {
+        guard captionCacheEnabled, let url = prefetchURL,
+              let model = cacheModel else { return }
+        let segStart = CaptionCacheStore.segmentStart(for: from)
+        let cached = CaptionCacheStore.shared.segments(
+            url: url, model: model.rawValue, language: language.rawValue,
+            from: segStart, to: from + effectivePrefetchAhead)
+        guard !cached.isEmpty else { return }
+        var count = 0
+        for segment in cached { count += insertCachedSegment(segment) }
+        addSystemLog(
+            key: "caption-cache-preload-\(prefetchTriggerCount)",
+            message: "[字幕缓存命中：预载 \(cached.count) 段/\(count) 句（模型=\(model.shortName)，含译文直接上屏）]")
+    }
+
+    /// 缓存段入时间线，返回新增句数（与已有条目去重/变体合并）
+    @discardableResult
+    private func insertCachedSegment(_ segment: CachedCaptionSegment) -> Int {
+        var added = 0
+        for caption in segment.captions {
+            if let idx = timeline.firstIndex(where: {
+                abs($0.start - caption.start) < 0.01
+                    && $0.original == caption.original
+            }) {
+                // 已有条目缺译文而缓存有：补上
+                if timeline[idx].translated == nil,
+                   let translated = caption.translated {
+                    timeline[idx].translated = translated
+                    timeline[idx].translatedSource = caption.translatedSource
+                }
+                continue
+            }
+            let entry = TimedCaption(
+                start: caption.start, end: caption.end,
+                original: caption.original, translated: caption.translated,
+                translatedSource: caption.translatedSource,
+                inferSeconds: caption.inferSeconds,
+                contextUsed: caption.contextUsed,
+                windowStart: caption.windowStart)
+            if resolveTimelineVariant(entry) == nil {
+                timeline.append(entry)
+                added += 1
+            }
+        }
+        timeline.sort { $0.start < $1.start }
+        return added
+    }
+
+    /// 识别完一段后快照入缓存（含跨段合并条目，靠入队去重防重复）。
+    /// 低质量标记：碎片未决，或有声（RMS 高）却无字幕——这类段在
+    /// 提前量充足时自动重识别覆盖，临近播放则先用缓存防断档。
+    private func saveSegmentToCache(segStart: Double, segSeconds: Double,
+                                    rms: Float, isFinal: Bool,
+                                    forceLowQuality: Bool = false) {
+        guard captionCacheEnabled, let url = prefetchURL,
+              let model = cacheModel else { return }
+        let segEnd = segStart + CaptionCacheStore.segmentSeconds
+        let captions = timeline
+            .filter { $0.start >= segStart - CaptionCacheStore.segmentSeconds
+                && $0.start < segEnd }
+            .map { CachedCaption(
+                start: $0.start, end: $0.end, original: $0.original,
+                translated: $0.translated,
+                translatedSource: $0.translatedSource,
+                inferSeconds: $0.inferSeconds, contextUsed: $0.contextUsed,
+                windowStart: $0.windowStart) }
+        let inSegment = captions.filter { $0.start >= segStart }
+        let lowQuality = forceLowQuality || heldPrefetch != nil
+            || (inSegment.isEmpty && rms > 0.02 && segSeconds >= 5)
+        CaptionCacheStore.shared.saveSegment(
+            url: url, model: model.rawValue, language: language.rawValue,
+            segment: CachedCaptionSegment(
+                segmentStart: segStart, captions: captions,
+                lowQuality: lowQuality, isFinal: isFinal,
+                updatedAt: Date().timeIntervalSince1970))
+    }
+
+    /// 清除当前视频字幕缓存（全部模型/语言）并从当前位置重新预识别
+    @discardableResult
+    func clearCurrentVideoCaptionCache() -> Bool {
+        guard let url = prefetchURL, let asset = prefetchAsset else {
+            return false
+        }
+        CaptionCacheStore.shared.clearVideo(url: url)
+        addSystemLog(key: "caption-cache-clear-\(Int(Date().timeIntervalSince1970))",
+                     message: "[已清除当前视频字幕缓存，重新预识别]")
+        let headers = prefetchOptions["AVURLAssetHTTPHeaderFieldsKey"]
+            as? [String: String] ?? [:]
+        startPrefetch(asset: asset, from: videoTimeProvider(),
+                      headers: headers, force: true)
+        return true
+    }
+
+    /// 重新识别当前段：删该段缓存（低质量段手动覆盖），其余段保留，
+    /// 时间线按缓存重建后优先重识别这一段
+    @discardableResult
+    func reRecognizeCurrentSegment() -> Bool {
+        guard let url = prefetchURL, let asset = prefetchAsset else {
+            return false
+        }
+        let segStart = CaptionCacheStore.segmentStart(
+            for: videoTimeProvider())
+        if captionCacheEnabled, let model = cacheModel {
+            CaptionCacheStore.shared.removeSegment(
+                url: url, model: model.rawValue,
+                language: language.rawValue, segmentStart: segStart)
+        }
+        addSystemLog(key: "caption-cache-redo-\(Int(segStart))-\(Int(Date().timeIntervalSince1970))",
+                     message: "[重新识别当前段 \(Int(segStart))-\(Int(segStart + 10))s]")
+        let headers = prefetchOptions["AVURLAssetHTTPHeaderFieldsKey"]
+            as? [String: String] ?? [:]
+        startPrefetch(asset: asset, from: segStart,
+                      headers: headers, force: true)
+        return true
+    }
+
+    func clearAllCaptionCache() {
+        CaptionCacheStore.shared.clearAll()
+        addSystemLog(key: "caption-cache-clear-all-\(Int(Date().timeIntervalSince1970))",
+                     message: "[已清除全部字幕缓存]")
+    }
+
+    func captionCacheBytes() -> Int64 {
+        CaptionCacheStore.shared.totalBytes()
+    }
+
     /// 预识别单循环：同一视频只有一个循环在跑。
     /// seek/重复触发只更新 prefetchFrom/coveredUntil 并自增 epoch，
     /// 正在读取的段不取消、读完按 epoch 丢弃结果后跳到新目标；
@@ -1442,18 +1615,15 @@ final class CaptionEngine: ObservableObject {
             }
         }
         var segmentRetries = 0
+        // 下一段音频并行预取：识别当前段时后台取下一段音频，
+        // 识别（单模型实例）仍串行，取音频与识别重叠省等待
+        var nextAudio: (segStart: Double, epoch: Int,
+                        task: Task<([Float], String), Error>)?
         while loopId == prefetchLoopId, !Task.isCancelled {
             // 开关关/已失败/已到片尾时不退出循环：seek 或重新打开开关后
             // startPrefetch 会重置状态并更新 epoch，循环自动恢复
             guard prefetchEnabled, enabled, !prefetchFailed, !prefetchFinished,
                   prefetchURL != nil else {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                continue
-            }
-            guard isReady else {
-                // 模型未就绪就等，不取消后重触发（旧实现等待中被新触发取消）
-                addSystemLog(key: "prefetch-wait-\(loopId)",
-                             message: "[预识别等待中：模型未就绪，就绪后自动开始]")
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
             }
@@ -1465,15 +1635,46 @@ final class CaptionEngine: ObservableObject {
                 coveredUntil = nowPlaying
                 prefetchFrom = nowPlaying
             }
-            let target = videoTimeProvider() + prefetchAhead
+            let target = videoTimeProvider() + effectivePrefetchAhead
             if coveredUntil >= target {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 continue
             }
-            // 每次往前读 10 秒音频（只提前有限时长，不整片下载）
-            let segStart = coveredUntil
-            let segEnd = segStart + 10
+            // 段对齐 10 秒网格（缓存键）：seek 到 55s 从 50s 段开始，
+            // 重播/seek 回同一位置必然命中同一缓存段
+            let segStart = CaptionCacheStore.segmentStart(for: coveredUntil)
+            let segEnd = segStart + CaptionCacheStore.segmentSeconds
             let epoch = prefetchEpoch
+            if segEnd < nowPlaying - Self.captionGraceSeconds {
+                coveredUntil = segEnd
+                continue
+            }
+            // 字幕缓存命中：直接入时间线跳过取音频+识别（模型未就绪
+            // 也能先上屏）。低质量段在提前量充足（>20s）时不命中，
+            // 自动重识别覆盖；临近播放先用缓存防断档。
+            if captionCacheEnabled, let url = prefetchURL,
+               let model = cacheModel,
+               let cached = CaptionCacheStore.shared.segment(
+                url: url, model: model.rawValue,
+                language: language.rawValue, segmentStart: segStart) {
+                if cached.lowQuality, segStart > nowPlaying + 20 {
+                    logTimelineDecision("缓存段 \(Int(segStart))s 质量低且提前量充足，重识别覆盖")
+                } else {
+                    insertCachedSegment(cached)
+                    coveredUntil = segEnd
+                    cacheHitStreak += 1
+                    if cached.isFinal { prefetchFinished = true }
+                    continue
+                }
+            }
+            guard isReady else {
+                // 模型未就绪就等，不取消后重触发（旧实现等待中被新触发取消）
+                addSystemLog(key: "prefetch-wait-\(loopId)",
+                             message: "[预识别等待中：模型未就绪，就绪后自动开始]")
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                continue
+            }
+            cacheHitStreak = 0
             do {
                 guard let url = prefetchURL else {
                     try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1481,17 +1682,28 @@ final class CaptionEngine: ObservableObject {
                 }
                 addSystemLog(key: "prefetch-reading-\(loopId)-\(epoch)",
                              message: "[预识别读取中：\(String(format: "%.1f", segStart))-\(String(format: "%.1f", segEnd))s 音频]")
-                let (samples, path): ([Float], String)
-                if let hlsSource {
-                    // HLS：分片下载+AES-128 解密+AAC 解码（seek 时
-                    // coveredUntil 已跳到新位置，这里按新位置取分片）
-                    samples = try await hlsSource.fetchSamples(from: segStart, to: segEnd)
-                    hlsPipelineActive = true
-                    path = "HLS 分片管线（m3u8 解析+分片下载+AES-128 解密+AAC 解码）"
-                } else {
-                    (samples, path) = try await Self.readAudio(
-                        url: url, options: prefetchOptions, from: segStart, to: segEnd)
+                let fetchAudio: @Sendable (Double, Double) async throws
+                    -> ([Float], String) = { [hlsSource, prefetchOptions] from, to in
+                    if let hlsSource {
+                        let samples = try await hlsSource.fetchSamples(
+                            from: from, to: to)
+                        return (samples, "HLS 分片管线（m3u8 解析+分片下载+AES-128 解密+AAC 解码）")
+                    }
+                    return try await Self.readAudio(
+                        url: url, options: prefetchOptions, from: from, to: to)
                 }
+                let (samples, path): ([Float], String)
+                if let pendingAudio = nextAudio,
+                   pendingAudio.segStart == segStart,
+                   pendingAudio.epoch == epoch {
+                    nextAudio = nil
+                    (samples, path) = try await pendingAudio.task.value
+                } else {
+                    nextAudio?.task.cancel()
+                    nextAudio = nil
+                    (samples, path) = try await fetchAudio(segStart, segEnd)
+                }
+                if hlsSource != nil { hlsPipelineActive = true }
                 // 读取期间 seek/换视频：结果丢弃，coveredUntil 已被新触发
                 // 设为新目标，下一轮从新位置读；不把取消/过期记为失败
                 guard loopId == prefetchLoopId, epoch == prefetchEpoch else { continue }
@@ -1499,10 +1711,30 @@ final class CaptionEngine: ObservableObject {
                 addSystemLog(key: "prefetch-path-\(loopId)",
                              message: "[预识别已启用：\(path)]")
                 if samples.count < sampleRate / 2 {
+                    // 已到片尾：空段也入缓存（final），重播不再探尾
+                    saveSegmentToCache(segStart: segStart, segSeconds: 0,
+                                       rms: 0, isFinal: true)
                     prefetchFinished = true
                     continue
                 }
                 let segSeconds = Double(samples.count) / Double(sampleRate)
+                // 并行预取下一段音频（缓存命中段不取；不跑太远），
+                // 与本段识别重叠；seek 后 epoch 不符自动丢弃
+                let nextStart = segEnd
+                let nextCached = captionCacheEnabled && cacheModel != nil
+                    && CaptionCacheStore.shared.segment(
+                        url: url, model: cacheModel!.rawValue,
+                        language: language.rawValue,
+                        segmentStart: nextStart) != nil
+                if !nextCached, segSeconds >= 9, nextStart < target + 10 {
+                    nextAudio = (nextStart, epoch, Task.detached(
+                        priority: .utility) {
+                        try await fetchAudio(
+                            nextStart,
+                            nextStart + CaptionCacheStore.segmentSeconds)
+                    })
+                }
+                var segmentSkippedExpired = false
                 // 未量化 kotoba/Qwen3 推理慢（kotoba 未量化编码器每窗约 7-8s；
                 // kotoba 量化版编码器已压缩，按快模型小窗口走）：
                 // Whisper 编码器固定 30s mel，4s 窗与 10s 整段单次成本相近，
@@ -1525,6 +1757,7 @@ final class CaptionEngine: ObservableObject {
                     if segStart + offset + chunkSeconds
                         < videoTimeProvider() - Self.captionGraceSeconds {
                         logTimelineDecision("跳过已过期窗 \(String(format: "%.0f", segStart + offset))-\(String(format: "%.0f", segStart + offset + chunkSeconds))s（播放已到 \(String(format: "%.0f", videoTimeProvider()))s）")
+                        segmentSkippedExpired = true
                         offset += chunkStep
                         continue
                     }
@@ -1534,6 +1767,11 @@ final class CaptionEngine: ObservableObject {
                     let chunk = Array(samples[startIdx..<endIdx])
                     if let (segments, infer, ctx) = await transcribeChunk(
                         chunk, context: contextEnabled ? lastPrefetchText : nil) {
+                        // 推理速度 EMA 驱动自适应提前量
+                        let ratio = infer
+                            / max(Double(chunk.count) / Double(sampleRate), 0.1)
+                        prefetchInferRatioEMA = prefetchInferRatioEMA
+                            .map { $0 * 0.7 + ratio * 0.3 } ?? ratio
                         if loopId != prefetchLoopId || epoch != prefetchEpoch {
                             logTimelineDecision("识别完成但 epoch 已变，丢弃 \(segments.count) 句（窗 \(String(format: "%.0f", segStart + offset))s）")
                             break
@@ -1650,8 +1888,16 @@ final class CaptionEngine: ObservableObject {
                     flushHeldPrefetch(reason: "等满一窗无续句")
                 }
                 if loopId == prefetchLoopId, epoch == prefetchEpoch {
-                    coveredUntil = segStart + segSeconds
+                    // 段网格对齐推进；不足 9s 视为片尾段
+                    coveredUntil = segSeconds >= 9
+                        ? segEnd : segStart + segSeconds
                     if segSeconds < 9 { prefetchFinished = true }
+                    let rms = sqrt(samples.reduce(Float(0)) { $0 + $1 * $1 }
+                                   / Float(max(samples.count, 1)))
+                    saveSegmentToCache(
+                        segStart: segStart, segSeconds: segSeconds, rms: rms,
+                        isFinal: segSeconds < 9,
+                        forceLowQuality: segmentSkippedExpired)
                 }
             } catch {
                 // 过期循环/epoch 已变（seek/换视频）或任务被取消：
@@ -2070,11 +2316,21 @@ final class CaptionEngine: ObservableObject {
         return true
     }
 
-    /// 翻译回填时间线（提前翻译，播放到时译文已就绪）
+    /// 翻译回填时间线（提前翻译，播放到时译文已就绪）；
+    /// 同步写字幕缓存，重播命中时译文一并上屏
     func noteTimelineTranslation(id: UUID, translated: String, source: String? = nil) {
         if let idx = timeline.firstIndex(where: { $0.id == id }) {
             timeline[idx].translated = translated
             timeline[idx].translatedSource = source
+            if captionCacheEnabled, let url = prefetchURL,
+               let model = cacheModel {
+                CaptionCacheStore.shared.updateTranslation(
+                    url: url, model: model.rawValue,
+                    language: language.rawValue,
+                    start: timeline[idx].start,
+                    original: timeline[idx].original,
+                    translated: translated, source: source)
+            }
         }
         noteTranslation(lineId: id, translated: translated, source: source)
     }
@@ -2766,6 +3022,17 @@ final class CaptionEngine: ObservableObject {
     /// （、）处再断；时长按字数加权（标点停顿加权），每句最短
     /// 0.9 秒、超限部分从长句回收，保证总时长不超 phrase 范围，
     /// 上屏节奏接近真实说话停顿而非整段一句挂 10 秒。
+    /// 单字发音时长权重（拍）：汉字读音长、假名一拍、拉丁/数字短
+    static func charSpeechWeight(_ ch: Character) -> Double {
+        guard let scalar = ch.unicodeScalars.first else { return 1 }
+        switch scalar.value {
+        case 0x4E00...0x9FFF, 0x3400...0x4DBF: return 1.6  // 汉字
+        case 0x3040...0x30FF: return 1.0                   // 假名
+        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A: return 0.6
+        default: return 0.3                                // 标点/空格
+        }
+    }
+
     static func splitPhrase(text: String, start: Double, end: Double)
         -> [SegmentResult] {
         var parts: [String] = []
@@ -2775,19 +3042,21 @@ final class CaptionEngine: ObservableObject {
             if "。！？!?…".contains(ch) { parts.append(cur); cur = "" }
         }
         if !cur.trimmingCharacters(in: .whitespaces).isEmpty { parts.append(cur) }
-        // 过长单句在读点处拆（保留读点），避免一行挂太久读不完
+        // 过长单句在读点/助词后拆，避免一行挂太久读不完
         parts = parts.flatMap { part -> [String] in
-            guard part.count > 24 else { return [part] }
+            guard part.count > 20 else { return [part] }
             var out: [String] = []
             var c = ""
             for ch in part {
                 c.append(ch)
-                if (ch == "、" || ch == "，") && c.count >= 10 {
+                let breakable = ch == "、" || ch == "，"
+                    || (part.count > 30 && "はがをにへとてで".contains(ch))
+                if breakable && c.count >= 8 {
                     out.append(c); c = ""
                 }
             }
             if !c.isEmpty {
-                if out.isEmpty || c.count >= 6 { out.append(c) }
+                if out.isEmpty || c.count >= 5 { out.append(c) }
                 else { out[out.count - 1] += c }
             }
             return out
@@ -2796,9 +3065,12 @@ final class CaptionEngine: ObservableObject {
         guard parts.count > 1, span > 0 else {
             return [SegmentResult(text: text, start: start, end: end)]
         }
-        // 权重 = 字数 + 句末停顿 3 字当量；最短 0.9s 后按比例回收
+        // 权重按发音时长估：汉字约 1.6 拍、假名 1 拍、拉丁/数字
+        // 0.6 拍，句末停顿加 3 拍；最短 0.9s 后按比例回收
         let weights = parts.map { part -> Double in
-            Double(part.count) + (hasSentenceFinalPunctuation(part) ? 3 : 1)
+            part.reduce(0.0) { sum, ch in
+                sum + Self.charSpeechWeight(ch)
+            } + (hasSentenceFinalPunctuation(part) ? 3 : 1)
         }
         let totalWeight = weights.reduce(0, +)
         var durations = weights.map { span * $0 / totalWeight }

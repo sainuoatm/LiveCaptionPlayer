@@ -49,6 +49,37 @@ final class HLSAudioSource: @unchecked Sendable {
     /// 已解码分片 PCM 缓存（index -> 16kHz mono Float32），上限淘汰
     private var pcmCache: [Int: [Float]] = [:]
     private let sampleRate = 16000
+    /// fetchSamples 串行门：预识别下一段音频并行预取/seek 重取/
+    /// 实时分片喂音频可能并发调用，内部缓存字典非线程安全，必须串行
+    private let gateLock = NSLock()
+    private var gateBusy = false
+    private var gateWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func acquireGate() async {
+        await withCheckedContinuation { cont in
+            gateLock.lock()
+            if !gateBusy {
+                gateBusy = true
+                gateLock.unlock()
+                cont.resume()
+            } else {
+                gateWaiters.append(cont)
+                gateLock.unlock()
+            }
+        }
+    }
+
+    private func releaseGate() {
+        gateLock.lock()
+        if gateWaiters.isEmpty {
+            gateBusy = false
+            gateLock.unlock()
+        } else {
+            let next = gateWaiters.removeFirst()
+            gateLock.unlock()
+            next.resume()
+        }
+    }
 
     init(url: URL, headers: [String: String]) {
         self.playlistURL = url
@@ -69,6 +100,8 @@ final class HLSAudioSource: @unchecked Sendable {
     /// 取 [from, to] 时间范围的 16kHz 单声道 PCM。
     /// 到片尾时返回较短数组；from 超出总时长返回空数组。
     func fetchSamples(from: Double, to: Double) async throws -> [Float] {
+        await acquireGate()
+        defer { releaseGate() }
         try await ensurePlaylist(covering: to)
         guard !segments.isEmpty else {
             throw HLSError(code: 1, message: "媒体播放列表没有分片")

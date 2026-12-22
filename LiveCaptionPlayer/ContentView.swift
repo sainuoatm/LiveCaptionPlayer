@@ -47,6 +47,9 @@ struct ContentView: View {
     @AppStorage("hallucinationFilter") private var hallucinationFilter = true
     @AppStorage("prefetchOn") private var prefetchOn = true
     @AppStorage("prefetchAhead") private var prefetchAhead = 30.0
+    /// 字幕缓存默认开：预识别结果按视频持久保存，重播/seek 直接上屏
+    @AppStorage("captionCacheOn") private var captionCacheOn = true
+    @State private var captionCacheNotice: String?
     @AppStorage("windowSeconds") private var windowSeconds = 4.0
     @AppStorage("windowManual") private var windowManual = false
     @AppStorage("contextOn") private var contextOn = true
@@ -85,7 +88,8 @@ struct ContentView: View {
     private var settingsSignature: String {
         [String(captionsOn), String(hallucinationFilter), languageRaw,
          String(captionDelay), String(keepCount), String(prefetchOn),
-         String(prefetchAhead), String(windowSeconds), String(windowManual), String(contextOn),
+         String(prefetchAhead), String(captionCacheOn),
+         String(windowSeconds), String(windowManual), String(contextOn),
          translationEngineRaw, displayModeRaw]
             .joined(separator: "|")
     }
@@ -213,7 +217,12 @@ struct ContentView: View {
                         consider(id: entry.id, original: entry.original,
                                  translated: entry.translated)
                     }
-                    for entry in captions.timeline {
+                    // 翻译预取：按播放顺序只译未来 45 秒内的预识别句，
+                    // 提前量自适应放大到 120s 时不白烧 DeepL 额度；
+                    // 译文回填时间线+字幕缓存，播放到时直接上屏
+                    for entry in captions.timeline
+                        .sorted(by: { $0.start < $1.start })
+                    where entry.start <= vm.currentTime + 45 {
                         consider(id: entry.id, original: entry.original,
                                  translated: entry.translated)
                     }
@@ -1018,11 +1027,34 @@ struct ContentView: View {
                 Section("字幕") {
                     Toggle("字幕开关（识别与显示）", isOn: $captionsOn)
                     Toggle("幻听过滤（去掉音乐段假字幕）", isOn: $hallucinationFilter)
-                    Toggle("预识别（提前识别，字幕与语音同步）", isOn: $prefetchOn)
-                    Picker("预识别提前量", selection: $prefetchAhead) {
+                    Toggle("预识别（默认开，提前识别，字幕与语音同步）",
+                           isOn: $prefetchOn)
+                    Picker("预识别提前量（基准）", selection: $prefetchAhead) {
                         Text("15 秒").tag(15.0)
                         Text("30 秒").tag(30.0)
                         Text("60 秒").tag(60.0)
+                    }
+                    Text("提前量自适应：识别快自动扩大（最高 120 秒）备足字幕与译文，识别慢自动收紧防落后；下一段音频与当前段识别并行预取。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Toggle("字幕缓存（重播/seek 直接上屏）",
+                           isOn: $captionCacheOn)
+                    Text("预识别结果与译文按视频+模型持久保存（上限 50MB，自动淘汰最旧）；换模型自动失效，低质量段提前量充足时自动重识别。关闭后不读不写缓存。当前占用 \(byteText(captions.captionCacheBytes()))。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("重新识别当前段") {
+                        captionCacheNotice = captions.reRecognizeCurrentSegment()
+                            ? "已删除当前段缓存并重新识别" : "尚无正在播放的视频"
+                    }
+                    Button("清除当前视频字幕缓存") {
+                        captionCacheNotice = captions.clearCurrentVideoCaptionCache()
+                            ? "已清除并重新预识别" : "尚无正在播放的视频"
+                    }
+                    Button("清除全部字幕缓存", role: .destructive) {
+                        captions.clearAllCaptionCache()
+                        captionCacheNotice = "已清除全部字幕缓存"
+                    }
+                    if let captionCacheNotice {
+                        Text(captionCacheNotice)
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         HStack { Text("识别窗口")
@@ -1194,6 +1226,8 @@ struct ContentView: View {
         captions.hallucinationFilter = hallucinationFilter
         captions.prefetchEnabled = prefetchOn
         captions.prefetchAhead = prefetchAhead
+        captions.captionCacheEnabled = captionCacheOn
+        captions.selectedModel = WhisperModel(rawValue: modelRaw)
         captions.windowSeconds = windowSeconds
         captions.windowManuallySet = windowManual
         captions.contextEnabled = contextOn
