@@ -1390,10 +1390,13 @@ struct ContentView: View {
         if url == ReferenceSubtitles.artplayerVideoURL, !reference.isLoaded {
             Task { await reference.loadArtplayerSample() }
         }
-        history.removeAll { $0 == url }
-        history.insert(url, at: 0)
-        history = Array(history.prefix(20))
-        UserDefaults.standard.set(history, forKey: "urlHistory")
+        // 带凭据的 URL（Emby api_key 等）不进历史，避免 token 落盘/展示
+        if !url.lowercased().contains("api_key=") {
+            history.removeAll { $0 == url }
+            history.insert(url, at: 0)
+            history = Array(history.prefix(20))
+            UserDefaults.standard.set(history, forKey: "urlHistory")
+        }
     }
 
     private func format(_ seconds: Double) -> String {

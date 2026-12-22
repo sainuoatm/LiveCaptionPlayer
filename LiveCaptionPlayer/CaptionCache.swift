@@ -66,8 +66,22 @@ final class CaptionCacheStore: @unchecked Sendable {
         (max(time, 0) / segmentSeconds).rounded(.down) * segmentSeconds
     }
 
+    /// 去掉 URL 里的凭据/会话参数（Emby api_key、PlaySessionId 等）：
+    /// 既不让 token 落进缓存文件，每次播放 session 不同也能命中同一缓存。
+    static func normalizedURLString(_ url: URL) -> String {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        else { return url.absoluteString }
+        let sensitive: Set<String> = ["api_key", "playsessionid", "token",
+                                      "access_token", "x-emby-token"]
+        comps.queryItems = comps.queryItems?.filter {
+            !sensitive.contains($0.name.lowercased())
+        }
+        if comps.queryItems?.isEmpty == true { comps.queryItems = nil }
+        return comps.string ?? url.absoluteString
+    }
+
     private func key(url: URL, model: String, language: String) -> String {
-        let raw = "\(url.absoluteString)|\(model)|\(language)|v\(Self.version)"
+        let raw = "\(Self.normalizedURLString(url))|\(model)|\(language)|v\(Self.version)"
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
@@ -131,7 +145,7 @@ final class CaptionCacheStore: @unchecked Sendable {
         let k = key(url: url, model: model, language: language)
         queue.async { [self] in
             var video = loadLocked(key: k) ?? CachedVideoCaptions(
-                version: Self.version, url: url.absoluteString,
+                version: Self.version, url: Self.normalizedURLString(url),
                 model: model, language: language, segments: [:],
                 updatedAt: Date().timeIntervalSince1970)
             video.segments[String(Int(segment.segmentStart))] = segment

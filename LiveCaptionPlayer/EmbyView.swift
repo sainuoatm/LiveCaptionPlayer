@@ -139,13 +139,103 @@ final class EmbyClient: ObservableObject {
         return URL(string: "\(base)/Items/\(item.Id)/Images/Primary?maxHeight=300&api_key=\(token)")
     }
 
-    /// 播放地址：mp4/mov 直链 static，其余（mkv 等）走 HLS 转码；也可手动选
-    func playURL(_ item: EmbyItem, hls: Bool) -> (String, [String: String]) {
-        let headers = token.map { ["X-Emby-Token": $0] } ?? [:]
-        if hls {
-            return ("\(base)/Videos/\(item.Id)/master.m3u8?DeviceId=\(deviceId)&MediaSourceId=\(item.Id)", headers)
+    private var playHeaders: [String: String] {
+        var h = ["X-Emby-Authorization": authHeader,
+                 "Authorization": authHeader]
+        if let token { h["X-Emby-Token"] = token }
+        return h
+    }
+
+    /// 播放地址：先走官方 PlaybackInfo 协商，拿 PlaySessionId 与
+    /// MediaSources[].TranscodingUrl / DirectStreamUrl（服务器生成的
+    /// URL 自带 api_key 等参数）。旧版手拼 master.m3u8 缺 api_key、
+    /// PlaySessionId 且 MediaSourceId 误用 item.Id，服务器回 403，
+    /// AVPlayer 与预识别分片管线都播不了。协商失败才手拼兜底
+    /// （补齐 api_key/DeviceId/PlaySessionId/正确 MediaSourceId）。
+    /// 请求头同时带 token 双头，播放器与预识别共用同一份。
+    func playURL(_ item: EmbyItem, hls: Bool) async -> (String, [String: String]) {
+        let headers = playHeaders
+        if let info = try? await playbackInfo(item),
+           let source = info.MediaSources?.first {
+            if hls, let t = source.TranscodingUrl, !t.isEmpty {
+                return (absolute(t), headers)
+            }
+            if !hls, let d = source.DirectStreamUrl, !d.isEmpty {
+                return (absolute(d), headers)
+            }
+            // 协商成功但缺对应 URL：用协商到的 session/source 手拼
+            return (buildURL(item, hls: hls,
+                             mediaSourceId: source.Id ?? item.Id,
+                             playSessionId: info.PlaySessionId), headers)
         }
-        return ("\(base)/Videos/\(item.Id)/stream?static=true&DeviceId=\(deviceId)", headers)
+        return (buildURL(item, hls: hls,
+                         mediaSourceId: item.MediaSources?.first?.Id ?? item.Id,
+                         playSessionId: UUID().uuidString), headers)
+    }
+
+    private func absolute(_ path: String) -> String {
+        var url = path.hasPrefix("http://") || path.hasPrefix("https://")
+            ? path : base + (path.hasPrefix("/") ? path : "/" + path)
+        // 服务器生成的转码 URL 一般已带 api_key；缺失时补上，
+        // 否则 AVPlayer 拉分片（不带自定义头）会被 403
+        if let token, !url.contains("api_key=") {
+            url += (url.contains("?") ? "&" : "?") + "api_key=\(token)"
+        }
+        return url
+    }
+
+    private func buildURL(_ item: EmbyItem, hls: Bool,
+                          mediaSourceId: String,
+                          playSessionId: String?) -> String {
+        var q = ["DeviceId=\(deviceId)",
+                 "MediaSourceId=\(mediaSourceId)"]
+        if let token { q.append("api_key=\(token)") }
+        if let playSessionId { q.append("PlaySessionId=\(playSessionId)") }
+        if hls {
+            q += ["VideoCodec=h264", "AudioCodec=aac",
+                  "TranscodingContainer=ts", "TranscodingProtocol=hls",
+                  "SegmentContainer=ts"]
+            return "\(base)/Videos/\(item.Id)/master.m3u8?\(q.joined(separator: "&"))"
+        }
+        q.append("static=true")
+        return "\(base)/Videos/\(item.Id)/stream?\(q.joined(separator: "&"))"
+    }
+
+    private func playbackInfo(_ item: EmbyItem) async throws -> PlaybackInfoResponse {
+        var comps = URLComponents(string: base + "/Items/\(item.Id)/PlaybackInfo")!
+        comps.queryItems = [URLQueryItem(name: "UserId", value: userId ?? "")]
+        var req = URLRequest(url: comps.url!, timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in playHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        let profile: [String: Any] = [
+            "MaxStreamingBitrate": 40_000_000,
+            "DirectPlayProfiles": [[
+                "Container": "mp4,mov,m4v", "Type": "Video",
+                "VideoCodec": "h264,hevc", "AudioCodec": "aac,mp3"]],
+            "TranscodingProfiles": [[
+                "Container": "ts", "Type": "Video",
+                "VideoCodec": "h264", "AudioCodec": "aac",
+                "Protocol": "hls", "Context": "Streaming",
+                "MaxAudioChannels": "2"]],
+            "SubtitleProfiles": [["Format": "srt", "Method": "External"]],
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "UserId": userId ?? "",
+            "StartTimeTicks": 0,
+            "IsPlayback": true,
+            "AutoOpenLiveStream": true,
+            "MaxStreamingBitrate": 40_000_000,
+            "DeviceProfile": profile,
+        ])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        guard code == 200 else {
+            throw NSError(domain: "Emby", code: code,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                     "PlaybackInfo HTTP \(code)"])
+        }
+        return try JSONDecoder().decode(PlaybackInfoResponse.self, from: data)
     }
     func prefersHLS(_ item: EmbyItem) -> Bool {
         let c = (item.MediaSources?.first?.Container ?? "").lowercased()
@@ -159,6 +249,17 @@ struct AuthResponse: Decodable {
     struct UserInfo: Decodable { let Id: String }
 }
 struct ItemsResponse: Decodable { let Items: [EmbyItem] }
+struct PlaybackInfoResponse: Decodable {
+    let PlaySessionId: String?
+    let MediaSources: [Source]?
+    struct Source: Decodable {
+        let Id: String?
+        let TranscodingUrl: String?
+        let DirectStreamUrl: String?
+        let SupportsDirectPlay: Bool?
+        let SupportsTranscoding: Bool?
+    }
+}
 struct EmbyItem: Decodable, Identifiable, Hashable {
     let Id: String
     let Name: String
@@ -167,7 +268,10 @@ struct EmbyItem: Decodable, Identifiable, Hashable {
     let ProductionYear: Int?
     let ImageTags: [String: String]?
     let MediaSources: [MediaSource]?
-    struct MediaSource: Decodable, Hashable { let Container: String? }
+    struct MediaSource: Decodable, Hashable {
+        let Id: String?
+        let Container: String?
+    }
     var id: String { Id }
     var isFolder: Bool { ["CollectionFolder", "Folder", "Series", "Season", "BoxSet"].contains(itemType) }
     var isPlayable: Bool { ["Movie", "Episode", "Video"].contains(itemType) }
@@ -352,7 +456,9 @@ private struct EmbyPlayRow: View {
         }
     }
     private func play(hls: Bool) {
-        let (url, headers) = client.playURL(item, hls: hls)
-        onPlay(url, headers)
+        Task {
+            let (url, headers) = await client.playURL(item, hls: hls)
+            onPlay(url, headers)
+        }
     }
 }
