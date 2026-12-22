@@ -22,6 +22,9 @@ final class EmbyClient: ObservableObject {
     }
     private var base: String {
         var s = server.trimmingCharacters(in: .whitespaces)
+        for suffix in ["/web/index.html", "/web", "/index.html"] where s.hasSuffix(suffix) {
+            s = String(s.dropLast(suffix.count))
+        }
         while s.hasSuffix("/") { s.removeLast() }
         if !s.hasPrefix("http://") && !s.hasPrefix("https://") { s = "http://" + s }
         return s
@@ -36,31 +39,56 @@ final class EmbyClient: ObservableObject {
         isLoggedIn = token != nil && userId != nil && !server.isEmpty
     }
 
+    /// 登录：自动探测 API 路径前缀（直连 /Users/... 与反代 /emby/Users/...），
+    /// 成功后把命中的前缀写回 server，后续浏览/播放都走同一前缀。
+    /// 失败时显示 HTTP 状态码+响应摘要，便于定位（401=账号密码，404=路径/端口不对）。
     func login(password: String) async {
         busy = true; error = nil
         defer { busy = false }
-        guard let url = URL(string: base + "/Users/AuthenticateByName") else {
-            error = "服务器地址无效"; return
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(authHeader, forHTTPHeaderField: "X-Emby-Authorization")
-        req.httpBody = try? JSONSerialization.data(
-            withJSONObject: ["Username": username, "Pw": password])
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
-                error = "登录失败（检查地址/账号/密码）"; return
+        let user = username.trimmingCharacters(in: .whitespaces)
+        var candidates = [base]
+        if !base.hasSuffix("/emby") { candidates.append(base + "/emby") }
+        var lastError = "登录失败"
+        for cand in candidates {
+            guard let url = URL(string: cand + "/Users/AuthenticateByName") else {
+                lastError = "服务器地址无效：\(cand)"; continue
             }
-            let auth = try JSONDecoder().decode(AuthResponse.self, from: data)
-            token = auth.AccessToken; userId = auth.User.Id
-            EmbyKeychain.save("token", auth.AccessToken)
-            EmbyKeychain.save("userId", auth.User.Id)
-            UserDefaults.standard.set(server, forKey: "embyServer")
-            UserDefaults.standard.set(username, forKey: "embyUsername")
-            isLoggedIn = true
-        } catch { self.error = "连接失败：\(error.localizedDescription)" }
+            var req = URLRequest(url: url, timeoutInterval: 15)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(authHeader, forHTTPHeaderField: "X-Emby-Authorization")
+            req.setValue(authHeader, forHTTPHeaderField: "Authorization")
+            req.httpBody = try? JSONSerialization.data(
+                withJSONObject: ["Username": user, "Pw": password])
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                if code == 200 {
+                    let auth = try JSONDecoder().decode(AuthResponse.self, from: data)
+                    token = auth.AccessToken; userId = auth.User.Id
+                    EmbyKeychain.save("token", auth.AccessToken)
+                    EmbyKeychain.save("userId", auth.User.Id)
+                    server = cand; username = user
+                    UserDefaults.standard.set(cand, forKey: "embyServer")
+                    UserDefaults.standard.set(user, forKey: "embyUsername")
+                    isLoggedIn = true
+                    return
+                }
+                let body = String(data: data.prefix(200), encoding: .utf8) ?? ""
+                if code == 401 || code == 403 {
+                    error = "账号或密码错误（HTTP \(code)）\(body.isEmpty ? "" : "：\(body)")"
+                    return
+                }
+                lastError = "HTTP \(code) @ \(url.path)\(body.isEmpty ? "" : "：\(body)")"
+            } catch let e as URLError {
+                lastError = "连接失败（\(e.code.rawValue)）：\(e.localizedDescription)。局域网地址请确认已允许本地网络权限（设置→隐私与安全性→本地网络→Subly），且手机与服务器同一 Wi-Fi。"
+                // 连接层失败换前缀也没用，直接报
+                error = lastError; return
+            } catch {
+                lastError = "登录异常：\(error.localizedDescription)"
+            }
+        }
+        error = "登录失败：\(lastError)。已尝试直连与 /emby 前缀，请核对地址端口（Emby 默认 8096）。"
     }
 
     func logout() {
@@ -77,9 +105,13 @@ final class EmbyClient: ObservableObject {
         var req = URLRequest(url: comps.url!)
         if let token { req.setValue(token, forHTTPHeaderField: "X-Emby-Token") }
         req.setValue(authHeader, forHTTPHeaderField: "X-Emby-Authorization")
+        req.setValue(authHeader, forHTTPHeaderField: "Authorization")
         let (data, resp) = try await URLSession.shared.data(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
-            throw URLError(.badServerResponse)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        guard code == 200 else {
+            let body = String(data: data.prefix(200), encoding: .utf8) ?? ""
+            throw NSError(domain: "Emby", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: "HTTP \(code) \(path) \(body)"])
         }
         return try JSONDecoder().decode(T.self, from: data)
     }
