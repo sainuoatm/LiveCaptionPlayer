@@ -130,14 +130,15 @@ struct ItemsResponse: Decodable { let Items: [EmbyItem] }
 struct EmbyItem: Decodable, Identifiable, Hashable {
     let Id: String
     let Name: String
-    let Type: String
+    let itemType: String
+    enum CodingKeys: String, CodingKey { case Id, Name, ProductionYear, ImageTags, MediaSources; case itemType = "Type" }
     let ProductionYear: Int?
     let ImageTags: [String: String]?
     let MediaSources: [MediaSource]?
     struct MediaSource: Decodable, Hashable { let Container: String? }
     var id: String { Id }
-    var isFolder: Bool { ["CollectionFolder", "Folder", "Series", "Season", "BoxSet"].contains(Type) }
-    var isPlayable: Bool { ["Movie", "Episode", "Video"].contains(Type) }
+    var isFolder: Bool { ["CollectionFolder", "Folder", "Series", "Season", "BoxSet"].contains(itemType) }
+    var isPlayable: Bool { ["Movie", "Episode", "Video"].contains(itemType) }
 }
 
 enum EmbyKeychain {
