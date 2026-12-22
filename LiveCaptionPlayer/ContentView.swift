@@ -621,13 +621,16 @@ struct ContentView: View {
                     Spacer()
                     captionQuickMenu.foregroundStyle(.white)
                     Button {
-                        fullscreenLandscape.toggle()
+                        // 按实际方向切换，状态脱节时也不会点一次没反应
+                        fullscreenLandscape = !OrientationController.isLandscapeNow
                         OrientationController.set(fullscreenLandscape ? .landscape : .portrait)
                         showHUD(icon: "rectangle.portrait.rotate",
                                 text: fullscreenLandscape ? "横屏" : "竖屏")
                         pokeControls()
                     } label: {
                         Image(systemName: "rectangle.portrait.rotate").font(.title3)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }.foregroundStyle(.white)
                     .accessibilityLabel("切换横竖屏")
                     Button { showFullscreen = false } label: {
@@ -637,6 +640,7 @@ struct ContentView: View {
                 .padding(.horizontal, 16).padding(.top, 8)
                 Spacer()
             }
+            .zIndex(10)
         }
         .onAppear {
             fullscreenLandscape = true

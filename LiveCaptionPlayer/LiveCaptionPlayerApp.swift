@@ -16,6 +16,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 }
 
 enum OrientationController {
+    /// 当前界面实际方向（按钮按实际方向切换，避免状态与实际脱节时点一次没反应）
+    static var isLandscapeNow: Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.interfaceOrientation.isLandscape ?? false
+    }
+
     static func set(_ mask: UIInterfaceOrientationMask) {
         AppDelegate.orientationLock = mask
         DispatchQueue.main.async {
@@ -26,27 +33,42 @@ enum OrientationController {
                     .compactMap({ $0 as? UIWindowScene }).first
             else { return }
 
-            // 通知整条 VC 链刷新支持方向（根 VC + fullScreenCover 呈现的 VC）
-            for window in scene.windows {
-                var vc = window.rootViewController
-                while let current = vc {
-                    current.setNeedsUpdateOfSupportedInterfaceOrientations()
-                    vc = current.presentedViewController
+            func refreshVCs() {
+                for window in scene.windows {
+                    var stack = [window.rootViewController].compactMap { $0 }
+                    while let current = stack.popLast() {
+                        current.setNeedsUpdateOfSupportedInterfaceOrientations()
+                        stack.append(contentsOf: current.children)
+                        if let presented = current.presentedViewController {
+                            stack.append(presented)
+                        }
+                    }
                 }
             }
+            refreshVCs()
 
-            let orientations: UIInterfaceOrientationMask =
-                mask == .portrait ? .portrait : .landscape
-            scene.requestGeometryUpdate(
-                .iOS(interfaceOrientations: orientations)) { _ in
-                // 首次请求可能因呈现动画未完成被拒，稍后重试一次
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    guard AppDelegate.orientationLock == mask else { return }
-                    scene.requestGeometryUpdate(
-                        .iOS(interfaceOrientations: orientations),
-                        errorHandler: nil)
+            // 几何请求用单一方向：传 .landscape（左右两个）系统可能不动作
+            let target: UIInterfaceOrientationMask =
+                mask == .portrait ? .portrait : .landscapeRight
+            func request(_ attempt: Int) {
+                guard AppDelegate.orientationLock == mask else { return }
+                refreshVCs()
+                scene.requestGeometryUpdate(
+                    .iOS(interfaceOrientations: target)) { _ in
+                    if attempt < 3 {
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.35) { request(attempt + 1) }
+                    } else {
+                        // 兜底：直接设设备方向值（侧载 App 常用）
+                        let value = mask == .portrait
+                            ? UIInterfaceOrientation.portrait.rawValue
+                            : UIInterfaceOrientation.landscapeRight.rawValue
+                        UIDevice.current.setValue(value, forKey: "orientation")
+                        UIViewController.attemptRotationToDeviceOrientation()
+                    }
                 }
             }
+            request(0)
         }
     }
 }
