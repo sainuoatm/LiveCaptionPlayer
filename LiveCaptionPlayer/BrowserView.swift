@@ -233,22 +233,36 @@ struct BrowserTabView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Button { vm.goBack() } label: { Image(systemName: "chevron.left") }
-                        .disabled(!vm.canGoBack)
-                    Button { vm.goForward() } label: { Image(systemName: "chevron.right") }
-                        .disabled(!vm.canGoForward)
-                    TextField("输入网址或搜索", text: $vm.addressText)
-                        .textFieldStyle(.roundedBorder)
-                        .autocapitalization(.none).autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .submitLabel(.go)
-                        .onSubmit { vm.submitAddress() }
+                HStack(spacing: 4) {
+                    Button { vm.goBack() } label: {
+                        Image(systemName: "chevron.left").frame(width: 32, height: 36)
+                    }.disabled(!vm.canGoBack)
+                    Button { vm.goForward() } label: {
+                        Image(systemName: "chevron.right").frame(width: 32, height: 36)
+                    }.disabled(!vm.canGoForward)
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.fill").font(.caption2)
+                            .foregroundStyle(.secondary)
+                        TextField("输入网址或搜索", text: $vm.addressText)
+                            .autocapitalization(.none).autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .submitLabel(.go)
+                            .onSubmit { vm.submitAddress() }
+                        if !vm.addressText.isEmpty {
+                            Button { vm.addressText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10).frame(height: 38)
+                    .background(Color.secondary.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 10))
                     Button { vm.reload() } label: {
-                        Image(systemName: "arrow.clockwise")
+                        Image(systemName: "arrow.clockwise").frame(width: 32, height: 36)
                     }
                 }
-                .padding(.horizontal, 12).padding(.vertical, 8)
+                .padding(.horizontal, 10).padding(.vertical, 8)
 
                 if vm.isLoading {
                     ProgressView(value: vm.progress)
@@ -270,7 +284,7 @@ struct BrowserTabView: View {
                                 .clipShape(Capsule())
                                 .shadow(radius: 4)
                         }
-                        .padding(.bottom, 16)
+                        .padding(.horizontal, 16).padding(.bottom, 14)
                     }
                 }
             }
@@ -285,9 +299,9 @@ struct BrowserTabView: View {
                                 Image(systemName: video.isHLS ? "antenna.radiowaves.left.and.right" : "film")
                                     .foregroundStyle(.indigo)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(video.displayName).font(.footnote).lineLimit(1)
+                                    Text(video.displayName).font(.footnote).lineLimit(2).truncationMode(.middle)
                                     Text(video.url).font(.caption2)
-                                        .foregroundStyle(.secondary).lineLimit(1)
+                                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                                 }
                             }
                             HStack(spacing: 8) {
@@ -295,22 +309,23 @@ struct BrowserTabView: View {
                                     showCandidates = false
                                     vm.play(video, mode: .floating)
                                 } label: {
-                                    Label("悬浮播放", systemImage: "pip.enter")
-                                }.buttonStyle(.bordered)
+                                    Label("悬浮", systemImage: "pip.enter")
+                                }.buttonStyle(.bordered).frame(maxWidth: .infinity)
                                 Button {
                                     showCandidates = false
                                     vm.play(video, mode: .fullscreen)
                                 } label: {
-                                    Label("全屏播放", systemImage: "arrow.up.left.and.arrow.down.right")
-                                }.buttonStyle(.bordered)
+                                    Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                                }.buttonStyle(.bordered).frame(maxWidth: .infinity)
                                 Button {
                                     showCandidates = false
                                     vm.play(video)
                                 } label: {
                                     Label("字幕播放器", systemImage: "captions.bubble.fill")
-                                }.buttonStyle(.borderedProminent)
+                                }.buttonStyle(.borderedProminent).frame(maxWidth: .infinity)
                             }
                             .font(.footnote).controlSize(.small)
+                            .frame(maxWidth: .infinity)
                         }
                         .padding(.vertical, 2)
                     }

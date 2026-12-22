@@ -1135,22 +1135,30 @@ struct ContentView: View {
                         }
                         Spacer()
                         if captions.isReady {
-                            Label("模型就绪", systemImage: "checkmark.circle.fill")
+                            Label("就绪", systemImage: "checkmark.circle.fill")
                                 .font(.footnote).foregroundStyle(.green)
                         }
                     }
-                    .padding(.vertical, 4)
+                    HStack(spacing: 8) {
+                        Image(systemName: "cpu").foregroundStyle(.indigo)
+                        Text("当前模型").foregroundStyle(.secondary)
+                        Spacer()
+                        Text((WhisperModel(rawValue: modelRaw) ?? .small).label)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.footnote)
+                    .padding(.vertical, 2)
                 }
                 Section("字幕识别") {
-                    Toggle("字幕开关（识别与显示）", isOn: $captionsOn)
+                    Toggle("字幕开关", isOn: $captionsOn)
                     Picker("识别语言", selection: $languageRaw) {
                         ForEach(CaptionLanguage.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
-                    Toggle("幻听过滤（去掉音乐段假字幕）", isOn: $hallucinationFilter)
+                    Toggle("幻听过滤", isOn: $hallucinationFilter)
                 }
                 Section("预识别与缓存") {
-                    Toggle("预识别（默认开，提前识别，字幕与语音同步）",
-                           isOn: $prefetchOn)
+                    Toggle("预识别", isOn: $prefetchOn)
                     Picker("预识别提前量（基准）", selection: $prefetchAhead) {
                         Text("15 秒").tag(15.0)
                         Text("30 秒").tag(30.0)
@@ -1158,8 +1166,7 @@ struct ContentView: View {
                     }
                     Text("提前量自适应：识别快自动扩大（最高 120 秒）备足字幕与译文，识别慢自动收紧防落后；下一段音频与当前段识别并行预取。")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Toggle("字幕缓存（重播/seek 直接上屏）",
-                           isOn: $captionCacheOn)
+                    Toggle("字幕缓存", isOn: $captionCacheOn)
                     Text("预识别结果与译文按视频+模型持久保存（上限 50MB，自动淘汰最旧）；换模型自动失效，低质量段提前量充足时自动重识别。关闭后不读不写缓存。当前占用 \(byteText(captions.captionCacheBytes()))。")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("重新识别当前段") {
@@ -1191,12 +1198,7 @@ struct ContentView: View {
                         Text("快模型（SenseVoice/Zipformer）建议 6 秒长句更完整；慢模型（kotoba 原版/Qwen3）窗口即段长，建议 10 秒；改动即时生效")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    Toggle("上下文识别（上一句喂给下一窗口）", isOn: $contextOn)
-                }
-                Section("字幕外观") {
-                    Picker("显示模式", selection: $displayModeRaw) {
-                        ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
-                    }
+                    Toggle("上下文识别", isOn: $contextOn)
                 }
                 Section("翻译") {
                     Picker("翻译引擎", selection: $translationEngineRaw) {
@@ -1239,7 +1241,10 @@ struct ContentView: View {
                     Text("DeepL Free key 以 :fx 结尾自动走免费域名；无 key 时自动跳过走 Google。key 只存本机 Keychain。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Section("位置与样式") {
+                Section("字幕外观") {
+                    Picker("显示模式", selection: $displayModeRaw) {
+                        ForEach(CaptionDisplayMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    }
                     Picker("字幕位置", selection: $positionRaw) {
                         ForEach(CaptionPosition.allCases) { Text($0.rawValue).tag($0.rawValue) }
                     }
@@ -1247,17 +1252,17 @@ struct ContentView: View {
                         Text("1 句（新句替换旧句）").tag(1)
                         Text("2 句").tag(2)
                     }
-                    HStack { Text("字号"); Slider(value: $fontSize, in: 13...28, step: 1)
+                    HStack { Text("字号").frame(width: 72, alignment: .leading); Slider(value: $fontSize, in: 13...28, step: 1)
                         Text("\(Int(fontSize))").monospacedDigit() }
-                    HStack { Text("背景透明度")
+                    HStack { Text("背景透明度").frame(width: 72, alignment: .leading)
                         Slider(value: $captionOpacity, in: 0...1, step: 0.05)
                         Text("\(Int(captionOpacity * 100))%").monospacedDigit() }
                     Picker("长按倍速", selection: $longPressRate) {
                         Text("2x").tag(2.0)
                         Text("3x").tag(3.0)
                     }
-                    Button("字幕位置复位（也可拖动字幕调整）") { captionOffsetY = 0 }
-                    HStack { Text("字幕延迟")
+                    Button("字幕位置复位") { captionOffsetY = 0 }
+                    HStack { Text("字幕延迟").frame(width: 72, alignment: .leading)
                         Slider(value: $captionDelay, in: -2...2, step: 0.25)
                         Text(String(format: "%+.2gs", captionDelay)).monospacedDigit() }
                 }
@@ -1272,7 +1277,7 @@ struct ContentView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("调试") {
-                    Toggle("调试模式（日志+参考字幕对照）", isOn: $debugMode)
+                    Toggle("调试模式", isOn: $debugMode)
                     Text("开启后主页下方显示识别日志（时间戳/原文/译文/耗时），可一键复制或分享；可加载 SRT 参考字幕按播放时间对照。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -1308,6 +1313,8 @@ struct ContentView: View {
                 }
             }
             .font(.subheadline)
+            .contentMargins(.bottom, 28, for: .scrollContent)
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 8) }
             .onAppear { captions.refreshModelSizes() }
             .alert("删除模型？", isPresented: Binding(
                 get: { modelToDelete != nil },
