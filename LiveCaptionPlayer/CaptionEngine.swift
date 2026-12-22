@@ -249,6 +249,19 @@ final class CaptionEngine: ObservableObject {
     private var haasFedSamples = 0
     /// 流式暂定文本（draft，未定稿，不翻译，定稿后走正常上屏+翻译）
     @Published private(set) var streamDraft = ""
+    private var streamDraftExpiry: Task<Void, Never>?
+
+    /// draft 预览过期清除：无新 draft 2.5 秒后消失（暂停/片尾/静音残留）
+    private func setStreamDraft(_ draft: String) {
+        if draft != streamDraft { streamDraft = draft }
+        streamDraftExpiry?.cancel()
+        guard !draft.isEmpty else { return }
+        streamDraftExpiry = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.streamDraft = ""
+        }
+    }
     private var loadedModel: WhisperModel?
     /// 最近一个已加载模型的实例缓存：切回时秒切（内存只保留一个旧的）
     private var cachedWhisper: (model: WhisperModel, kit: WhisperKit)?
@@ -541,6 +554,7 @@ final class CaptionEngine: ObservableObject {
     private func resetHaasLive() {
         haasLive = nil
         haasCommittedCount = 0
+        streamDraftExpiry?.cancel()
         streamDraft = ""
     }
 
@@ -2343,16 +2357,33 @@ final class CaptionEngine: ObservableObject {
                 }
                 _ = try await live.flush()
                 let infer = Date().timeIntervalSince(start)
-                var segments: [SegmentResult] = live.phrases.compactMap { phrase in
+                // phrases 常整段一句：按句末标点拆句，时间按字数比例分配
+                var segments: [SegmentResult] = live.phrases.flatMap { phrase in
                     var text = (hallucinationFilter
                                 ? Self.stripHallucination(phrase.text)
                                 : Self.stripSpecialTokens(phrase.text))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     text = Self.stripInternalRepeat(text)
-                    guard !text.isEmpty else { return nil }
-                    return SegmentResult(text: text,
-                                         start: phrase.startSeconds,
-                                         end: max(phrase.endSeconds, phrase.startSeconds))
+                    guard !text.isEmpty else { return [SegmentResult]() }
+                    let start = phrase.startSeconds
+                    let end = max(phrase.endSeconds, start)
+                    var parts: [String] = []
+                    var cur = ""
+                    for ch in text {
+                        cur.append(ch)
+                        if "。！？!?".contains(ch) { parts.append(cur); cur = "" }
+                    }
+                    if !cur.trimmingCharacters(in: .whitespaces).isEmpty { parts.append(cur) }
+                    if parts.count <= 1 {
+                        return [SegmentResult(text: text, start: start, end: end)]
+                    }
+                    let total = Double(parts.reduce(0) { $0 + $1.count })
+                    var t = start
+                    return parts.map { part in
+                        let dur = (end - start) * Double(part.count) / total
+                        defer { t += dur }
+                        return SegmentResult(text: part, start: t, end: t + dur)
+                    }
                 }
                 if segments.isEmpty {
                     let whole = Self.stripHallucination(live.text)
@@ -2563,6 +2594,7 @@ final class CaptionEngine: ObservableObject {
         }
         let infer = Date().timeIntervalSince(inferStart)
         // 新定稿句入队
+        let hadNewCommit = haasCommittedCount < live.phrases.count
         while haasCommittedCount < live.phrases.count {
             let phrase = live.phrases[haasCommittedCount]
             haasCommittedCount += 1
@@ -2594,8 +2626,10 @@ final class CaptionEngine: ObservableObject {
                                 windowStart: haasLiveStartVideoTime))
         }
         // draft 预览（未定稿部分）
-        let draft = live.openText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if draft != streamDraft { streamDraft = draft }
+        var draft = live.openText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 刚定稿且 draft 未变化（残留旧暂定文本）则清除，等新 draft
+        if hadNewCommit, draft == streamDraft { draft = "" }
+        setStreamDraft(draft)
         flushPending()
     }
 
