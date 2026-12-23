@@ -244,6 +244,117 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: showMiniPlayer)
         .fullScreenCover(isPresented: $showFullscreen) { fullscreenView }
+        .onChange(of: showFullscreen) { _, presented in
+            // 呈现动画开始前就锁方向，全屏直接横屏展示，
+            // 不等 onAppear 才转（会先竖屏闪一下再旋转）
+            OrientationController.set(presented ? .landscape : .portrait)
+            if presented { fullscreenLandscape = true }
+        }
+        .translationTask(
+            source: Locale.Language(identifier: "ja"),
+            target: Locale.Language(identifier: "zh-Hans")
+        ) { session in
+            try? await session.prepareTranslation()
+            // 已处理完翻译的句子（id -> 当时原文，原文被合并改写后可重试）。
+            // 规则（花花 2026-12-21）：Google 译文回来才上屏译文，原文可先显示；
+            // Google 失败/超时/限流才用苹果兜底一次，不再二次替换，画面不跳。
+            var resolved: [UUID: String] = [:]
+            // draft 苹果兜底已尝试的原文（失败不反复重试，draft 变了再试）
+            var draftAppleAttempted: String?
+            while !Task.isCancelled {
+                let deeplFirst = translationEngineRaw
+                    == TranslationEngine.deeplFirst.rawValue
+                let googleFirst = deeplFirst || translationEngineRaw
+                    == TranslationEngine.googleFirst.rawValue
+                var seen = Set<UUID>()
+                // pending 带上屏时刻：按截止时间排序，先译马上要显示的。
+                // 旧版先塞 debugLog 里所有未译的已播句、再逐句串行请求，
+                // 一窗十几句要译十几秒，译文永远追不上画面（只剩日语）
+                var pending: [(id: UUID, original: String,
+                               context: String?, at: Double)] = []
+                func consider(id: UUID, original: String,
+                              translated: String?, at: Double,
+                              context: String? = nil) {
+                    guard seen.insert(id).inserted else { return }
+                    if translated == nil && resolved[id] != original {
+                        pending.append((id, original, context, at))
+                    }
+                }
+                for line in captions.lines {
+                    consider(id: line.id, original: line.original,
+                             translated: line.translated, at: line.videoTime,
+                             context: captions.translationContext(
+                                for: line.id, original: line.original))
+                }
+                // 翻译预取：只译未来 45 秒内、且还没播完的预识别句，
+                // 已播完的不再补译堵队列；译文回填时间线+字幕缓存
+                for entry in captions.timeline
+                where entry.start <= vm.currentTime + 45
+                    && entry.end >= vm.currentTime - 2 {
+                    consider(id: entry.id, original: entry.original,
+                             translated: entry.translated, at: entry.start,
+                             context: captions.translationContext(
+                                for: entry.id, original: entry.original))
+                }
+                pending.sort { $0.at < $1.at }
+                // DeepL 整批一次请求（text 数组），一窗句子同时回来
+                var remaining = pending
+                if deeplFirst, !pending.isEmpty {
+                    remaining = []
+                    var idx = 0
+                    while idx < pending.count {
+                        let chunk = Array(pending[idx..<min(idx + 24, pending.count)])
+                        let texts = await DeepLTranslator.shared.translateBatch(
+                            chunk.map(\.original),
+                            context: chunk.first?.context)
+                        for (j, line) in chunk.enumerated() {
+                            if j < texts.count, let text = texts[j] {
+                                resolved[line.id] = line.original
+                                captions.applyTranslation(
+                                    id: line.id, translated: text, source: "DeepL")
+                            } else {
+                                remaining.append(line)
+                            }
+                        }
+                        idx += chunk.count
+                    }
+                }
+                for line in remaining {
+                    resolved[line.id] = line.original
+                    var fallbackReason: String? = deeplFirst ? "DeepL失败" : nil
+                    if googleFirst {
+                        let result = await GoogleTranslator.shared
+                            .translate(line.original)
+                        if let text = result.text {
+                            captions.applyTranslation(
+                                id: line.id, translated: text, source: "Google")
+                            continue
+                        }
+                        fallbackReason = result.failure
+                    }
+                    // Google 失败/超时/限流冷却（或仅苹果模式）：苹果兜底一次，
+                    // 日志译文来源注明兜底原因
+                    if let response = try? await session.translate(line.original) {
+                        let src = fallbackReason.map { "苹果（\($0)兜底）" } ?? "苹果"
+                        captions.applyTranslation(id: line.id,
+                                                  translated: response.targetText,
+                                                  source: src)
+                    }
+                }
+                // draft 增量翻译苹果兜底：仅苹果模式，或 Google
+                // 失败/冷却时引擎把 draft 交到这里（节流在引擎侧）
+                if let draft = captions.draftAppleFallbackSource(),
+                   draft != draftAppleAttempted {
+                    draftAppleAttempted = draft
+                    if let response = try? await session.translate(draft) {
+                        captions.applyDraftTranslation(
+                            response.targetText, for: draft)
+                    }
+                }
+                if resolved.count > 1000 { resolved.removeAll() }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
         .sheet(isPresented: $showQuickSheet) { quickSheet }
     }
 
@@ -389,103 +500,6 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { captionQuickMenu }
-            }
-            .translationTask(
-                source: Locale.Language(identifier: "ja"),
-                target: Locale.Language(identifier: "zh-Hans")
-            ) { session in
-                try? await session.prepareTranslation()
-                // 已处理完翻译的句子（id -> 当时原文，原文被合并改写后可重试）。
-                // 规则（花花 2026-12-21）：Google 译文回来才上屏译文，原文可先显示；
-                // Google 失败/超时/限流才用苹果兜底一次，不再二次替换，画面不跳。
-                var resolved: [UUID: String] = [:]
-                // draft 苹果兜底已尝试的原文（失败不反复重试，draft 变了再试）
-                var draftAppleAttempted: String?
-                while !Task.isCancelled {
-                    let deeplFirst = translationEngineRaw
-                        == TranslationEngine.deeplFirst.rawValue
-                    let googleFirst = deeplFirst || translationEngineRaw
-                        == TranslationEngine.googleFirst.rawValue
-                    var seen = Set<UUID>()
-                    var pending: [(id: UUID, original: String,
-                                   context: String?)] = []
-                    func consider(id: UUID, original: String,
-                                  translated: String?,
-                                  context: String? = nil) {
-                        guard seen.insert(id).inserted else { return }
-                        if translated == nil && resolved[id] != original {
-                            pending.append((id, original, context))
-                        }
-                    }
-                    for line in captions.lines {
-                        consider(id: line.id, original: line.original,
-                                 translated: line.translated,
-                                 context: captions.translationContext(
-                                    for: line.id, original: line.original))
-                    }
-                    for entry in captions.debugLog where entry.source != "系统" {
-                        consider(id: entry.id, original: entry.original,
-                                 translated: entry.translated,
-                                 context: captions.translationContext(
-                                    for: entry.id, original: entry.original))
-                    }
-                    // 翻译预取：按播放顺序只译未来 45 秒内的预识别句，
-                    // 提前量自适应放大到 120s 时不白烧 DeepL 额度；
-                    // 译文回填时间线+字幕缓存，播放到时直接上屏
-                    for entry in captions.timeline
-                        .sorted(by: { $0.start < $1.start })
-                    where entry.start <= vm.currentTime + 45 {
-                        consider(id: entry.id, original: entry.original,
-                                 translated: entry.translated,
-                                 context: captions.translationContext(
-                                    for: entry.id, original: entry.original))
-                    }
-                    for line in pending {
-                        resolved[line.id] = line.original
-                        var fallbackReason: String?
-                        if deeplFirst {
-                            let result = await DeepLTranslator.shared
-                                .translate(line.original,
-                                           context: line.context)
-                            if let text = result.text {
-                                captions.applyTranslation(
-                                    id: line.id, translated: text, source: "DeepL")
-                                continue
-                            }
-                            fallbackReason = result.failure
-                        }
-                        if googleFirst {
-                            let result = await GoogleTranslator.shared
-                                .translate(line.original)
-                            if let text = result.text {
-                                captions.applyTranslation(
-                                    id: line.id, translated: text, source: "Google")
-                                continue
-                            }
-                            fallbackReason = result.failure
-                        }
-                        // Google 失败/超时/限流冷却（或仅苹果模式）：苹果兜底一次，
-                        // 日志译文来源注明兜底原因
-                        if let response = try? await session.translate(line.original) {
-                            let src = fallbackReason.map { "苹果（\($0)兜底）" } ?? "苹果"
-                            captions.applyTranslation(id: line.id,
-                                                      translated: response.targetText,
-                                                      source: src)
-                        }
-                    }
-                    // draft 增量翻译苹果兜底：仅苹果模式，或 Google
-                    // 失败/冷却时引擎把 draft 交到这里（节流在引擎侧）
-                    if let draft = captions.draftAppleFallbackSource(),
-                       draft != draftAppleAttempted {
-                        draftAppleAttempted = draft
-                        if let response = try? await session.translate(draft) {
-                            captions.applyDraftTranslation(
-                                response.targetText, for: draft)
-                        }
-                    }
-                    if resolved.count > 1000 { resolved.removeAll() }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                }
             }
             .onAppear {
                 vm.captions = captions

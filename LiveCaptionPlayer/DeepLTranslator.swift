@@ -69,6 +69,77 @@ actor DeepLTranslator {
         }
     }
 
+
+    /// 批量翻译：一窗预识别可一次产出十几句，逐句串行请求译文必然
+    /// 跟不上上屏（日志译文最终都有、画面却只有日语）。DeepL text
+    /// 数组一次请求整批返回；context 用整批共同前文。
+    /// 返回与输入等长的数组，失败项为 nil（调用方逐句兜底）。
+    func translateBatch(_ texts: [String],
+                        context: String? = nil) async -> [String?] {
+        guard texts.count > 1 else {
+            if let t = texts.first {
+                return [await translate(t, context: context).text]
+            }
+            return []
+        }
+        let trimmedContext = context?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var results: [String?] = Array(repeating: nil, count: texts.count)
+        var missIdx: [Int] = []
+        var missTexts: [String] = []
+        for (i, t) in texts.enumerated() {
+            let k = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                + "\u{1}" + (trimmedContext ?? "")
+            if let hit = cache[k] { results[i] = hit }
+            else { missIdx.append(i); missTexts.append(t) }
+        }
+        guard !missTexts.isEmpty else { return results }
+        guard let apiKey = DeepLKeychain.load(), !apiKey.isEmpty else {
+            return results
+        }
+        if let cooldownUntil, Date() < cooldownUntil { return results }
+        let host = apiKey.hasSuffix(":fx") ? "api-free.deepl.com" : "api.deepl.com"
+        var req = URLRequest(url: URL(string: "https://\(host)/v2/translate")!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8
+        req.setValue("DeepL-Auth-Key \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body: [String: Any] = [
+            "text": missTexts,
+            "source_lang": "JA",
+            "target_lang": "ZH-HANS",
+        ]
+        if let trimmedContext, !trimmedContext.isEmpty {
+            body["context"] = trimmedContext
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else { registerFailure(); return results }
+            struct Resp: Decodable {
+                struct T: Decodable { let text: String }
+                let translations: [T]
+            }
+            let decoded = try JSONDecoder().decode(Resp.self, from: data)
+            for (j, idx) in missIdx.enumerated()
+            where j < decoded.translations.count {
+                let text = decoded.translations[j].text
+                guard !text.isEmpty else { continue }
+                results[idx] = text
+                let k = missTexts[j]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    + "\u{1}" + (trimmedContext ?? "")
+                cache[k] = text
+            }
+            if cache.count > 500 { cache.removeAll() }
+            consecutiveFailures = 0
+        } catch {
+            registerFailure()
+        }
+        return results
+    }
+
     private func registerFailure() {
         consecutiveFailures += 1
         if consecutiveFailures >= 3 {

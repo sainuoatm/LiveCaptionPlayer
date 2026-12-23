@@ -21,7 +21,7 @@ enum CaptionLanguage: String, CaseIterable, Identifiable {
 }
 
 struct CaptionLine: Identifiable, Equatable {
-    let id = UUID()
+    var id = UUID()
     var original: String
     var translated: String?
     /// 译文来源：Google / 苹果
@@ -2457,7 +2457,10 @@ final class CaptionEngine: ObservableObject {
                 return true
             }
             shownTimelineId = entry.id
-            lines = [CaptionLine(original: entry.original, translated: entry.translated,
+            // id 必须与时间线条目一致：否则译文回填按 id 找不到显示行，
+            // 只能靠 shownTimelineId 兜底，换句间隙回填的译文会丢
+            lines = [CaptionLine(id: entry.id,
+                                 original: entry.original, translated: entry.translated,
                                  translatedSource: entry.translatedSource,
                                  videoTime: entry.start,
                                  endTime: min(entry.end, entry.start + Self.maxDisplaySeconds),
