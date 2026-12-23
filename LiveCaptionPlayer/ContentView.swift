@@ -81,6 +81,33 @@ struct ContentView: View {
     @State private var videoMirrored = false
     @State private var miniOffset = CGSize.zero
     @State private var miniDragStart = CGSize.zero
+    @State private var activeMountId = "local"
+    @State private var nasEntries: [NASEntry] = []
+    @State private var nasPath = "/"
+    @State private var nasLoading = false
+    @State private var nasError: String?
+    @State private var fileSearch = ""
+    @State private var fileFilter = "全部"
+    @State private var showMountSheet = false
+    @State private var showImportSheet = false
+    @State private var editingMount: StorageMount?
+    @State private var mountForm = MountForm()
+    @State private var mountFormError: String?
+    @State private var mountSaving = false
+    @State private var importDirectURL = ""
+    @AppStorage("videoAspectMode") private var aspectModeRaw = "适应"
+    @State private var sleepMinutes = 0
+    @State private var sleepTask: Task<Void, Never>?
+    @State private var showQuickSheet = false
+    @State private var currentMediaTitle = ""
+    @State private var modelFilter = "全部"
+    @State private var miniMuted = false
+    @State private var mountsList: [StorageMount] = {
+        guard let data = UserDefaults.standard.data(forKey: "storageMounts"),
+              let list = try? JSONDecoder().decode([StorageMount].self, from: data)
+        else { return [] }
+        return list
+    }()
 
     private var displayMode: CaptionDisplayMode {
         CaptionDisplayMode(rawValue: displayModeRaw) ?? .bilingual
@@ -103,6 +130,66 @@ struct ContentView: View {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         return "v\(short) (\(build))"
+    }
+
+    private var videoGravity: AVLayerVideoGravity {
+        switch aspectModeRaw {
+        case "填充": return .resizeAspectFill
+        case "拉伸": return .resize
+        default: return .resizeAspect
+        }
+    }
+
+    private func setSleepTimer(minutes: Int) {
+        sleepMinutes = minutes
+        sleepTask?.cancel()
+        guard minutes > 0 else {
+            showHUD(icon: "moon.zzz", text: "已取消定时关闭")
+            return
+        }
+        showHUD(icon: "moon.zzz.fill", text: "定时关闭：\(minutes) 分钟后暂停")
+        sleepTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(minutes) * 60_000_000_000)
+            guard !Task.isCancelled else { return }
+            if vm.isPlaying { vm.togglePlay() }
+            sleepMinutes = 0
+            showHUD(icon: "moon.zzz.fill", text: "定时关闭已暂停播放")
+        }
+    }
+
+    /// 导出双语 SRT 到 Documents 并弹共享表单（原型）
+    private func exportBilingualSRT() {
+        let entries = captions.timeline.sorted { $0.start < $1.start }
+        guard !entries.isEmpty else {
+            showHUD(icon: "doc.text", text: "暂无已识别字幕可导出")
+            return
+        }
+        func stamp(_ s: Double) -> String {
+            let ms = Int((s - floor(s)) * 1000)
+            let total = Int(s)
+            return String(format: "%02d:%02d:%02d,%03d",
+                          total / 3600, (total / 60) % 60, total % 60, ms)
+        }
+        var out = ""
+        for (i, e) in entries.enumerated() {
+            out += "\(i + 1)\n\(stamp(e.start)) --> \(stamp(max(e.end, e.start + 0.5)))\n"
+            out += e.original + "\n"
+            if let tr = e.translated { out += tr + "\n" }
+            out += "\n"
+        }
+        let dir = FileManager.default.urls(for: .documentDirectory,
+                                           in: .userDomainMask)[0]
+            .appendingPathComponent("Videos", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir,
+                                                 withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("Subly-双语字幕.srt")
+        do {
+            try out.write(to: url, atomically: true, encoding: .utf8)
+            shareItem = ShareItem(url: url)
+            refreshLocalFiles()
+        } catch {
+            showHUD(icon: "doc.text", text: "导出失败：\(error.localizedDescription)")
+        }
     }
 
     var body: some View {
@@ -152,6 +239,7 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: showMiniPlayer)
         .fullScreenCover(isPresented: $showFullscreen) { fullscreenView }
+        .sheet(isPresented: $showQuickSheet) { quickSheet }
     }
 
     /// 悬浮小窗播放器：浏览器嗅探视频直接小窗播放，可拖动，
@@ -159,7 +247,7 @@ struct ContentView: View {
     private var miniPlayer: some View {
         VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
-                PlayerLayerView(player: vm.player) { layer in
+                PlayerLayerView(player: vm.player, gravity: videoGravity) { layer in
                     vm.registerPlayerLayer(layer)
                 }
                 if captionsOn, let line = captions.lines.last,
@@ -171,6 +259,26 @@ struct ContentView: View {
                         .background(Color.black.opacity(0.55))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                         .padding(.bottom, 26).padding(.horizontal, 6)
+                }
+                VStack(spacing: 0) {
+                    HStack(spacing: 6) {
+                        Text("PiP · \(currentMediaTitle.isEmpty ? "Subly" : currentMediaTitle)")
+                            .font(.caption2.weight(.semibold)).lineLimit(1)
+                        Spacer()
+                        Button {
+                            miniMuted.toggle()
+                            vm.player.isMuted = miniMuted
+                        } label: {
+                            Image(systemName: miniMuted
+                                  ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        }
+                        .accessibilityLabel("静音切换")
+                    }
+                    .foregroundStyle(.white).font(.footnote.bold())
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(LinearGradient(colors: [.black.opacity(0.6), .clear],
+                                               startPoint: .top, endPoint: .bottom))
+                    Spacer()
                 }
                 HStack(spacing: 16) {
                     Button { vm.togglePlay() } label: {
@@ -205,8 +313,8 @@ struct ContentView: View {
                 DragGesture(minimumDistance: 8)
                     .onChanged { v in
                         miniOffset = CGSize(
-                            width: miniDragStart.width + v.translation.width,
-                            height: miniDragStart.height + v.translation.height)
+                            width: min(max(miniDragStart.width + v.translation.width, -260), 12),
+                            height: min(max(miniDragStart.height + v.translation.height, -520), 12))
                     }
                     .onEnded { _ in miniDragStart = miniOffset }
             )
@@ -261,6 +369,9 @@ struct ContentView: View {
                 modelCard
                     .padding(.horizontal, 12).padding(.top, 8)
 
+                engineStatusRow
+                    .padding(.horizontal, 12).padding(.top, 8)
+                if !captions.timeline.isEmpty { timelineCard }
                 if debugMode { debugPanel }
 
                 historyList
@@ -404,7 +515,7 @@ struct ContentView: View {
     private func videoArea(fullscreen: Bool) -> some View {
         ZStack(alignment: position == .bottom ? .bottom : .top) {
             GeometryReader { geo in
-                PlayerLayerView(player: vm.player) { layer in
+                PlayerLayerView(player: vm.player, gravity: videoGravity) { layer in
                     vm.registerPlayerLayer(layer)
                 }
                 .frame(width: videoRotation % 180 == 0 ? geo.size.width : geo.size.height,
@@ -576,6 +687,34 @@ struct ContentView: View {
                             Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
                         }
                         .accessibilityLabel("水平镜像")
+                        Menu {
+                            ForEach(["适应", "填充", "拉伸"], id: \.self) { mode in
+                                Button {
+                                    aspectModeRaw = mode
+                                    showHUD(icon: "aspectratio", text: "画面比例：\(mode)")
+                                } label: {
+                                    if aspectModeRaw == mode {
+                                        Label(mode, systemImage: "checkmark")
+                                    } else { Text(mode) }
+                                }
+                            }
+                        } label: { Image(systemName: "aspectratio") }
+                        .accessibilityLabel("画面比例")
+                        Menu {
+                            ForEach([0, 15, 30, 45, 60], id: \.self) { m in
+                                Button(m == 0 ? "关闭" : "\(m) 分钟") {
+                                    setSleepTimer(minutes: m)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: sleepMinutes > 0
+                                  ? "moon.zzz.fill" : "moon.zzz")
+                        }
+                        .accessibilityLabel("定时关闭")
+                        Button { showQuickSheet = true } label: {
+                            Image(systemName: "slider.horizontal.3")
+                        }
+                        .accessibilityLabel("字幕与模型快捷微调")
                         Button { vm.togglePictureInPicture() } label: {
                             Image(systemName: "pip.enter")
                         }
@@ -645,6 +784,97 @@ struct ContentView: View {
         }
     }
 
+    /// 字幕与模型快捷微调（原型 BottomSheet）：播放中不离开画面调整
+    private var quickSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    SectionCard(title: "字幕") {
+                        SettingsCardRow { Toggle("字幕开关", isOn: $captionsOn) }
+                        SettingsCardRow {
+                            Picker("显示模式", selection: $displayModeRaw) {
+                                ForEach(CaptionDisplayMode.allCases) {
+                                    Text($0.rawValue).tag($0.rawValue)
+                                }
+                            }.pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        SettingsCardRow {
+                            Picker("字幕位置", selection: $positionRaw) {
+                                ForEach(CaptionPosition.allCases) {
+                                    Text($0.rawValue).tag($0.rawValue)
+                                }
+                            }.pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        SettingsCardRow {
+                            HStack { Text("字号").frame(width: 72, alignment: .leading)
+                                Slider(value: $fontSize, in: 12...32, step: 1)
+                                Text("\(Int(fontSize))").monospacedDigit() }
+                        }
+                        SettingsCardRow(isLast: true) {
+                            HStack { Text("背景透明度").frame(width: 72, alignment: .leading)
+                                Slider(value: $captionOpacity, in: 0...1, step: 0.05)
+                                Text("\(Int(captionOpacity * 100))%").monospacedDigit() }
+                        }
+                    }
+                    SectionCard(title: "识别") {
+                        SettingsCardRow {
+                            Picker("识别语言", selection: $languageRaw) {
+                                ForEach(CaptionLanguage.allCases) {
+                                    Text($0.rawValue).tag($0.rawValue)
+                                }
+                            }.pickerStyle(.menu).frame(maxWidth: .infinity)
+                        }
+                        SettingsCardRow {
+                            Toggle("预识别", isOn: $prefetchOn)
+                        }
+                        SettingsCardRow {
+                            Button("重新识别当前段") {
+                                _ = captions.reRecognizeCurrentSegment()
+                                showQuickSheet = false
+                            }
+                        }
+                        SettingsCardRow(isLast: true) {
+                            Button("导出双语 SRT") {
+                                showQuickSheet = false
+                                exportBilingualSRT()
+                            }
+                        }
+                    }
+                    SectionCard(title: "画面") {
+                        SettingsCardRow {
+                            Picker("画面比例", selection: $aspectModeRaw) {
+                                ForEach(["适应", "填充", "拉伸"], id: \.self) {
+                                    Text($0).tag($0)
+                                }
+                            }.pickerStyle(.segmented)
+                        }
+                        SettingsCardRow(isLast: true) {
+                            Picker("定时关闭", selection: Binding(
+                                get: { sleepMinutes },
+                                set: { setSleepTimer(minutes: $0) })) {
+                                Text("关闭").tag(0)
+                                Text("15 分").tag(15)
+                                Text("30 分").tag(30)
+                                Text("45 分").tag(45)
+                                Text("60 分").tag(60)
+                            }.pickerStyle(.segmented)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(SublyTheme.canvas)
+            .navigationTitle("字幕与模型快捷微调")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showQuickSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
     private var fullscreenView: some View {
         ZStack(alignment: .bottom) {
             Color.black.ignoresSafeArea()
@@ -652,6 +882,18 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             VStack(spacing: 0) {
                 HStack {
+                    Button { showFullscreen = false } label: {
+                        Image(systemName: "chevron.left").font(.title3.bold())
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }.foregroundStyle(.white)
+                    .accessibilityLabel("退出全屏并返回原页面")
+                    if !currentMediaTitle.isEmpty {
+                        Text(currentMediaTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white).lineLimit(1)
+                            .shadow(radius: 3)
+                    }
                     Spacer()
                     captionQuickMenu.foregroundStyle(.white)
                     Button {
@@ -686,6 +928,26 @@ struct ContentView: View {
     // MARK: - 控制条
 
     private var controlBar: some View {
+        VStack(spacing: 4) {
+            // 三层进度：缓冲（灰）/ 预识别领先（绿）/ 已播（靛蓝）
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.22))
+                    if vm.duration > 0 {
+                        Capsule().fill(Color.white.opacity(0.45))
+                            .frame(width: geo.size.width
+                                   * min(max(vm.bufferedUntil / vm.duration, 0), 1))
+                        Capsule().fill(SublyTheme.ready.opacity(0.85))
+                            .frame(width: geo.size.width
+                                   * min(max(captions.coveredUntil / vm.duration, 0), 1))
+                        Capsule().fill(SublyTheme.accent)
+                            .frame(width: geo.size.width
+                                   * min(max(vm.currentTime / vm.duration, 0), 1))
+                    }
+                }
+            }
+            .frame(height: 4)
+            .padding(.horizontal, 2)
         HStack(spacing: 10) {
             Button { vm.seek(by: -10); pokeControls() } label: {
                 Image(systemName: "gobackward.10")
@@ -728,6 +990,7 @@ struct ContentView: View {
             Button { showFullscreen = true } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
             }
+        }
         }
     }
 
@@ -887,6 +1150,96 @@ struct ContentView: View {
         .background(Color.secondary.opacity(0.10))
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .padding(.horizontal, 12).padding(.top, 8)
+    }
+
+    /// 引擎状态+动作行（原型）：模型 · 预识别领先 · 重识别/参考SRT/导出
+    private var engineStatusRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(captions.isReady ? SublyTheme.ready : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text("\((WhisperModel(rawValue: modelRaw) ?? .small).shortName)")
+                    .font(.footnote.weight(.semibold)).lineLimit(1)
+                if prefetchOn, vm.duration > 0 {
+                    Text("预识别 +\(max(0, Int(captions.coveredUntil - vm.currentTime)))s")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(SublyTheme.ready)
+                }
+                Spacer()
+                Text("双击±10s · 长按倍速 · 横拖进度")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Button {
+                    _ = captions.reRecognizeCurrentSegment()
+                    showHUD(icon: "arrow.clockwise", text: "已重新识别当前段")
+                } label: { Label("重识别当前段", systemImage: "arrow.clockwise") }
+                Button {
+                    if reference.isLoaded {
+                        reference.clear()
+                    } else {
+                        Task { await reference.loadArtplayerSample() }
+                    }
+                    debugMode = true
+                } label: {
+                    Label(reference.isLoaded ? "关闭参考 SRT" : "加载参考 SRT",
+                          systemImage: "doc.text")
+                }
+                Button { exportBilingualSRT() } label: {
+                    Label("导出 SRT", systemImage: "square.and.arrow.up")
+                }
+            }
+            .font(.caption).buttonStyle(.bordered).controlSize(.small)
+        }
+        .padding(10)
+        .background(SublyTheme.surfaceCard,
+                    in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14)
+            .strokeBorder(Color.primary.opacity(0.07),
+                          lineWidth: SublyTheme.hairlineWidth))
+    }
+
+    /// 双语时间轴卡片（原型）：点击跳转，当前句高亮
+    private var timelineCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("双语时间轴（\(captions.timeline.count) 句）")
+                .font(.footnote.bold()).foregroundStyle(.secondary)
+                .padding(.horizontal, 12).padding(.top, 14).padding(.bottom, 6)
+            ForEach(captions.timeline.sorted { $0.start < $1.start }.suffix(30)) { entry in
+                let isCurrent = vm.currentTime >= entry.start
+                    && vm.currentTime < entry.end
+                Button { vm.seek(to: entry.start) } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Text(format(entry.start))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(isCurrent ? SublyTheme.accent : .secondary)
+                            .frame(width: 52, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.original).font(.footnote)
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if let tr = entry.translated {
+                                Text(tr).font(.footnote.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        if isCurrent {
+                            Text("播放中").font(.caption2.bold())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(SublyTheme.accent, in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(isCurrent ? SublyTheme.accent.opacity(0.10)
+                                : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 6)
+            }
+        }
     }
 
     // MARK: - 历史记录
@@ -1110,38 +1463,77 @@ struct ContentView: View {
         return roots
     }
 
+    // MARK: - 文件页（原型：挂载卡片 + 搜索筛选 + 文件列表）
+
+    private var mounts: [StorageMount] { mountsList }
+
+    private func saveMounts(_ list: [StorageMount]) {
+        mountsList = list
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: "storageMounts")
+        }
+    }
+
     private var filesTab: some View {
         NavigationStack {
-            List {
-                Section("沙盒目录") {
-                    ForEach(sandboxRoots, id: \.name) { root in
-                        NavigationLink {
-                            DirectoryView(title: root.name, directory: root.url,
-                                          onPlay: { url in
-                                              play(url.absoluteString)
-                                              showFullscreen = true
-                                          },
-                                          onShare: { shareItem = ShareItem(url: $0) })
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    mountCards
+                    statusBar
+                    searchAndFilters
+                    if let nasError {
+                        Text(nasError).font(.footnote).foregroundStyle(.red)
+                    }
+                    if nasLoading {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("正在连接并读取目录…")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    if activeMountId != "local", nasPath != "/" {
+                        Button {
+                            nasPath = (nasPath as NSString).deletingLastPathComponent
+                            if nasPath.isEmpty { nasPath = "/" }
+                            Task { await loadNAS() }
                         } label: {
-                            HStack {
-                                Image(systemName: "folder.fill")
-                                    .foregroundStyle(SublyTheme.accent)
-                                Text(root.name)
-                                Spacer()
-                                DirSizeText(url: root.url)
-                            }
+                            Label("返回上级（\(nasPath)）", systemImage: "chevron.left")
+                                .font(.footnote)
+                        }
+                    }
+                    fileRows
+                    sandboxSection
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .padding(.bottom, 28)
+            }
+            .background(SublyTheme.canvas)
+            .navigationTitle("文件")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 8) {
+                        Button {
+                            editingMount = nil
+                            mountForm = MountForm()
+                            showMountSheet = true
+                        } label: {
+                            Label("挂载 NAS", systemImage: "server.rack")
+                                .font(.footnote)
+                        }
+                        Button { showImportSheet = true } label: {
+                            Label("导入", systemImage: "plus").font(.footnote)
                         }
                     }
                 }
-                Section {
-                    Button { showFileImporter = true } label: {
-                        Label("导入本地视频", systemImage: "square.and.arrow.down")
-                    }
-                } footer: {
-                    Text("导入的视频存 Documents/Videos；下载的 IPA 在 Documents/Updates。视频点击播放，任意文件可共享/删除，模型目录删除需二次确认。")
-                }
             }
-            .navigationTitle("文件")
+            .onAppear {
+                refreshLocalFiles()
+                if activeMountId != "local" { Task { await loadNAS() } }
+            }
+            .sheet(isPresented: $showMountSheet) { mountSheet }
+            .sheet(isPresented: $showImportSheet) { importSheet }
             .fileImporter(isPresented: $showFileImporter,
                           allowedContentTypes: [.movie, .video, .mpeg4Movie,
                                                 .quickTimeMovie, .item],
@@ -1160,11 +1552,674 @@ struct ContentView: View {
         }
     }
 
+    private var activeMount: StorageMount? {
+        mounts.first { $0.id == activeMountId }
+    }
+
+    private var mountCards: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                mountCard(id: "local", badge: "LOCAL", name: "本机存储",
+                          detail: "On My iPhone · Documents", editable: nil)
+                ForEach(mounts) { mount in
+                    mountCard(id: mount.id, badge: mount.proto.rawValue,
+                              name: mount.name,
+                              detail: mount.displayHost, editable: mount)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func mountCard(id: String, badge: String, name: String,
+                           detail: String, editable: StorageMount?) -> some View {
+        let active = activeMountId == id
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(badge)
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(SublyTheme.accent)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(SublyTheme.accent.opacity(0.14),
+                                in: RoundedRectangle(cornerRadius: 5))
+                Spacer()
+                if let editable {
+                    Menu {
+                        Button {
+                            editingMount = editable
+                            mountForm = MountForm(mount: editable)
+                            showMountSheet = true
+                        } label: { Label("编辑", systemImage: "pencil") }
+                        Button(role: .destructive) {
+                            var list = mounts
+                            list.removeAll { $0.id == editable.id }
+                            saveMounts(list)
+                            NASKeychain.delete(editable.id)
+                            SMBClient.shared.invalidate(editable.id)
+                            if activeMountId == editable.id {
+                                activeMountId = "local"
+                            }
+                        } label: { Label("删除挂载", systemImage: "trash") }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Text(name).font(.subheadline.weight(.semibold)).lineLimit(1)
+            Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .frame(width: 144, alignment: .leading)
+        .padding(10)
+        .background(active ? SublyTheme.accent.opacity(0.12)
+                    : SublyTheme.surfaceCard,
+                    in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16)
+            .strokeBorder(active ? SublyTheme.accent.opacity(0.6)
+                          : Color.primary.opacity(0.07),
+                          lineWidth: SublyTheme.hairlineWidth))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            activeMountId = id
+            nasPath = "/"
+            nasError = nil
+            if id != "local" { Task { await loadNAS() } }
+            else { refreshLocalFiles() }
+        }
+    }
+
+    private var statusBar: some View {
+        HStack {
+            Text(activeMountId == "local"
+                 ? "Documents/Videos"
+                 : (activeMount?.displayHost ?? "") + (nasPath == "/" ? "" : nasPath))
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Spacer()
+            Text("字幕缓存 \(byteText(captions.captionCacheBytes()))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(SublyTheme.ready)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(SublyTheme.surfaceCard,
+                    in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12)
+            .strokeBorder(Color.primary.opacity(0.06),
+                          lineWidth: SublyTheme.hairlineWidth))
+    }
+
+    private var searchAndFilters: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("搜索文件名…", text: $fileSearch)
+                    .autocapitalization(.none).autocorrectionDisabled()
+                if !fileSearch.isEmpty {
+                    Button { fileSearch = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(SublyTheme.surfaceCard,
+                        in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.primary.opacity(0.06),
+                              lineWidth: SublyTheme.hairlineWidth))
+            HStack(spacing: 6) {
+                ForEach(["全部", "视频", "字幕 SRT"], id: \.self) { tag in
+                    Button {
+                        fileFilter = tag
+                    } label: {
+                        Text(tag).font(.caption.weight(.medium))
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(fileFilter == tag
+                                        ? SublyTheme.accent
+                                        : Color.primary.opacity(0.06),
+                                        in: Capsule())
+                            .foregroundStyle(fileFilter == tag
+                                             ? Color.white : Color.secondary)
+                    }
+                }
+                Spacer()
+                if activeMountId != "local" {
+                    Button {
+                        Task { await loadNAS() }
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                }
+            }
+        }
+    }
+
+    private func matchesFilter(name: String, isVideo: Bool, isSRT: Bool) -> Bool {
+        if !fileSearch.isEmpty,
+           !name.localizedCaseInsensitiveContains(fileSearch) { return false }
+        switch fileFilter {
+        case "视频": return isVideo
+        case "字幕 SRT": return isSRT
+        default: return true
+        }
+    }
+
+    @ViewBuilder
+    private var fileRows: some View {
+        if activeMountId == "local" {
+            let shown = localFiles.filter {
+                matchesFilter(name: $0.name, isVideo: $0.isVideo,
+                              isSRT: $0.url.pathExtension.lowercased() == "srt")
+            }
+            if shown.isEmpty {
+                emptyFilesHint("暂无本地文件，点右上角「导入」添加视频")
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(shown) { file in
+                        fileRow(name: file.name,
+                                meta: byteText(file.size),
+                                isDirectory: false, isVideo: file.isVideo,
+                                isSRT: file.url.pathExtension.lowercased() == "srt") {
+                            if file.isVideo {
+                                play(file.url.absoluteString)
+                                showFullscreen = true
+                            } else if file.url.pathExtension.lowercased() == "srt" {
+                                setLocalSRTReference(file.url)
+                            } else {
+                                shareItem = ShareItem(url: file.url)
+                            }
+                        }
+                        .contextMenu {
+                            Button { shareItem = ShareItem(url: file.url) } label: {
+                                Label("共享", systemImage: "square.and.arrow.up")
+                            }
+                            Button(role: .destructive) {
+                                try? FileManager.default.removeItem(at: file.url)
+                                refreshLocalFiles()
+                            } label: { Label("删除", systemImage: "trash") }
+                        }
+                    }
+                }
+            }
+        } else {
+            let shown = nasEntries.filter {
+                $0.isDirectory || matchesFilter(name: $0.name,
+                                                isVideo: $0.isVideo,
+                                                isSRT: $0.isSRT)
+            }
+            if shown.isEmpty && !nasLoading && nasError == nil {
+                emptyFilesHint("此目录为空或没有匹配文件")
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(shown) { entry in
+                        fileRow(name: entry.name, meta: entry.meta,
+                                isDirectory: entry.isDirectory,
+                                isVideo: entry.isVideo, isSRT: entry.isSRT) {
+                            openNASEntry(entry)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func emptyFilesHint(_ text: String) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: "folder").font(.title2).foregroundStyle(.secondary)
+            Text(text).font(.footnote).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 28)
+    }
+
+    private func fileRow(name: String, meta: String, isDirectory: Bool,
+                         isVideo: Bool, isSRT: Bool,
+                         action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: isDirectory ? "folder.fill"
+                      : isVideo ? "film" : isSRT ? "doc.text" : "doc")
+                    .font(.system(size: 17))
+                    .foregroundStyle(isDirectory ? Color.orange
+                                     : isVideo ? SublyTheme.accent
+                                     : SublyTheme.ready)
+                    .frame(width: 40, height: 40)
+                    .background((isDirectory ? Color.orange
+                                 : isVideo ? SublyTheme.accent
+                                 : SublyTheme.ready).opacity(0.13),
+                                in: RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).font(.subheadline).foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(meta).font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if isDirectory {
+                    Image(systemName: "chevron.right")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else if isVideo {
+                    Image(systemName: "play.fill")
+                        .font(.footnote).foregroundStyle(SublyTheme.accent)
+                } else if isSRT {
+                    Text("设对照").font(.caption.weight(.medium))
+                        .foregroundStyle(SublyTheme.ready)
+                }
+            }
+            .padding(12)
+            .background(SublyTheme.surfaceCard,
+                        in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(Color.primary.opacity(0.07),
+                              lineWidth: SublyTheme.hairlineWidth))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var sandboxSection: some View {
+        SectionCard(title: "沙盒目录",
+                    footer: "导入的视频存 Documents/Videos；下载的 IPA 在 Documents/Updates。模型目录删除需二次确认。") {
+            ForEach(Array(sandboxRoots.enumerated()), id: \.element.name) { index, root in
+                SettingsCardRow(isLast: index == sandboxRoots.count - 1) {
+                    NavigationLink {
+                        DirectoryView(title: root.name, directory: root.url,
+                                      onPlay: { url in
+                                          play(url.absoluteString)
+                                          showFullscreen = true
+                                      },
+                                      onShare: { shareItem = ShareItem(url: $0) })
+                    } label: {
+                        HStack {
+                            Image(systemName: "folder.fill")
+                                .foregroundStyle(SublyTheme.accent)
+                            Text(root.name).foregroundStyle(.primary)
+                            Spacer()
+                            DirSizeText(url: root.url)
+                            Image(systemName: "chevron.right")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: NAS 操作
+
+    private func loadNAS() async {
+        guard let mount = activeMount else { return }
+        nasLoading = true
+        nasError = nil
+        defer { nasLoading = false }
+        do {
+            switch mount.proto {
+            case .webdav:
+                let path = nasPath == "/"
+                    ? (mount.share.hasPrefix("/") ? mount.share : "/" + mount.share)
+                    : nasPath
+                nasEntries = try await WebDAVClient.list(mount, path: path)
+            case .smb:
+                nasEntries = try await SMBClient.shared.list(mount, path: nasPath)
+            }
+        } catch {
+            nasEntries = []
+            nasError = error.localizedDescription
+        }
+    }
+
+    private func openNASEntry(_ entry: NASEntry) {
+        guard let mount = activeMount else { return }
+        if entry.isDirectory {
+            nasPath = entry.path
+            Task { await loadNAS() }
+            return
+        }
+        if entry.isSRT {
+            Task { await setNASSRTReference(mount: mount, entry: entry) }
+            return
+        }
+        guard entry.isVideo else {
+            nasError = "暂不支持播放此文件类型"
+            return
+        }
+        switch mount.proto {
+        case .webdav:
+            guard let url = WebDAVClient.fileURL(mount, path: entry.path) else {
+                nasError = "WebDAV 文件地址无效"
+                return
+            }
+            play(url.absoluteString, headers: WebDAVClient.authHeaders(mount))
+            showFullscreen = true
+        case .smb:
+            Task {
+                do {
+                    let manager = try await SMBClient.shared.manager(for: mount)
+                    let loader = SMBResourceLoader(manager: manager,
+                                                   path: entry.path,
+                                                   size: entry.size)
+                    let asset = loader.makeAsset(fileName: entry.name)
+                    vm.loadSMB(asset: asset, loader: loader,
+                               displayURL: "smb://\(mount.host)\(entry.path)")
+                    showFullscreen = true
+                } catch {
+                    nasError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func setLocalSRTReference(_ url: URL) {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            nasError = "SRT 读取失败"
+            return
+        }
+        reference.translated = SRTParser.parse(text)
+        reference.status = "已加载本地参考 SRT：\(url.lastPathComponent)（\(reference.translated.count) 条）"
+        debugMode = true
+    }
+
+    private func setNASSRTReference(mount: StorageMount, entry: NASEntry) async {
+        do {
+            let data: Data
+            switch mount.proto {
+            case .webdav:
+                guard let url = WebDAVClient.fileURL(mount, path: entry.path)
+                else { throw NASError.message("WebDAV 文件地址无效") }
+                var req = URLRequest(url: url, timeoutInterval: 20)
+                for (k, v) in WebDAVClient.authHeaders(mount) {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+                let (d, resp) = try await URLSession.shared.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                guard code == 200 else {
+                    throw NASError.message("SRT 下载失败（HTTP \(code)）")
+                }
+                data = d
+            case .smb:
+                let manager = try await SMBClient.shared.manager(for: mount)
+                data = try await manager.contents(atPath: entry.path)
+            }
+            reference.translated = SRTParser.parse(String(decoding: data, as: UTF8.self))
+            reference.status = "已加载 NAS 参考 SRT：\(entry.name)（\(reference.translated.count) 条）"
+            debugMode = true
+        } catch {
+            nasError = error.localizedDescription
+        }
+    }
+
+    // MARK: 挂载 / 导入 Sheet
+
+    struct MountForm {
+        var name = ""
+        var proto: StorageProtocol = .smb
+        var host = ""
+        var port = "445"
+        var share = "/Media"
+        var username = ""
+        var password = ""
+        init() {}
+        init(mount: StorageMount) {
+            name = mount.name; proto = mount.proto; host = mount.host
+            port = mount.port; share = mount.share; username = mount.username
+        }
+    }
+
+    private var mountSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    Picker("协议", selection: $mountForm.proto) {
+                        ForEach(StorageProtocol.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: mountForm.proto) { _, proto in
+                        if mountForm.port == "445" || mountForm.port == "5244"
+                            || mountForm.port.isEmpty {
+                            mountForm.port = proto.defaultPort
+                        }
+                    }
+                    SectionCard(footer: mountForm.proto == .smb
+                        ? "共享目录路径第一段为共享名，如 /Anime_RAW 或 /Media/动画。密码只存本机 Keychain。"
+                        : "主机可填 https://dav.example.com，共享目录如 /dav/动画。密码只存本机 Keychain，播放走 Basic 鉴权。") {
+                        SettingsCardRow {
+                            TextField("存储备注名，如 群晖 DS923+", text: $mountForm.name)
+                        }
+                        SettingsCardRow {
+                            TextField(mountForm.proto == .smb
+                                      ? "主机 IP 或域名，如 192.168.1.102"
+                                      : "主机，如 https://dav.example.com",
+                                      text: $mountForm.host)
+                                .autocapitalization(.none).autocorrectionDisabled()
+                                .keyboardType(.URL)
+                        }
+                        SettingsCardRow {
+                            HStack {
+                                Text("端口").foregroundStyle(.secondary)
+                                Spacer()
+                                TextField(mountForm.proto.defaultPort,
+                                          text: $mountForm.port)
+                                    .keyboardType(.numberPad)
+                                    .multilineTextAlignment(.trailing)
+                                    .frame(width: 90)
+                            }
+                        }
+                        SettingsCardRow {
+                            TextField("共享目录路径，如 /Anime_RAW",
+                                      text: $mountForm.share)
+                                .autocapitalization(.none).autocorrectionDisabled()
+                        }
+                        SettingsCardRow {
+                            TextField("账号（留空为匿名/访客）",
+                                      text: $mountForm.username)
+                                .autocapitalization(.none).autocorrectionDisabled()
+                        }
+                        SettingsCardRow(isLast: true) {
+                            SecureField(editingMount == nil ? "密码"
+                                        : "密码（留空保持不变）",
+                                        text: $mountForm.password)
+                        }
+                    }
+                    if let mountFormError {
+                        Text(mountFormError).font(.footnote).foregroundStyle(.red)
+                    }
+                    Button {
+                        saveMount()
+                    } label: {
+                        Text(mountSaving ? "连接测试中…" : "连接并保存挂载")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(mountSaving)
+                }
+                .padding(16)
+            }
+            .background(SublyTheme.canvas)
+            .navigationTitle(editingMount == nil ? "挂载 NAS / SMB / WebDAV" : "编辑网络存储")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showMountSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func saveMount() {
+        let name = mountForm.name.trimmingCharacters(in: .whitespaces)
+        let host = mountForm.host.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, !host.isEmpty else {
+            mountFormError = "请填写备注名和主机"
+            return
+        }
+        var mount = editingMount ?? StorageMount(name: name, proto: mountForm.proto,
+                                                 host: host, port: mountForm.port,
+                                                 share: mountForm.share,
+                                                 username: mountForm.username)
+        mount.name = name; mount.proto = mountForm.proto; mount.host = host
+        mount.port = mountForm.port.trimmingCharacters(in: .whitespaces)
+        mount.share = mountForm.share.trimmingCharacters(in: .whitespaces)
+        if mount.share.isEmpty { mount.share = "/" }
+        mount.username = mountForm.username.trimmingCharacters(in: .whitespaces)
+        if !mountForm.password.isEmpty || editingMount == nil {
+            NASKeychain.save(mount.id, mountForm.password)
+        }
+        SMBClient.shared.invalidate(mount.id)
+        mountSaving = true
+        mountFormError = nil
+        Task {
+            // 保存前真实连接测试：列根目录，失败不保存并显示原因
+            do {
+                switch mount.proto {
+                case .webdav:
+                    let path = mount.share.hasPrefix("/")
+                        ? mount.share : "/" + mount.share
+                    _ = try await WebDAVClient.list(mount, path: path)
+                case .smb:
+                    _ = try await SMBClient.shared.list(mount, path: "/")
+                }
+                var list = mounts
+                if let idx = list.firstIndex(where: { $0.id == mount.id }) {
+                    list[idx] = mount
+                } else {
+                    list.append(mount)
+                }
+                saveMounts(list)
+                activeMountId = mount.id
+                nasPath = "/"
+                showMountSheet = false
+                await loadNAS()
+            } catch {
+                mountFormError = error.localizedDescription
+            }
+            mountSaving = false
+        }
+    }
+
+    private var importSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    Button {
+                        showImportSheet = false
+                        showFileImporter = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "folder")
+                                .foregroundStyle(SublyTheme.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("从“文件”App 导入").foregroundStyle(.primary)
+                                Text("支持 MP4 / MKV / MOV 与 SRT 字幕")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(14)
+                        .background(SublyTheme.surfaceCard,
+                                    in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    .buttonStyle(.plain)
+                    SectionCard(title: "直链 URL 全屏播放") {
+                        SettingsCardRow(isLast: true) {
+                            HStack(spacing: 8) {
+                                TextField("https://example.com/video.m3u8",
+                                          text: $importDirectURL)
+                                    .autocapitalization(.none)
+                                    .autocorrectionDisabled()
+                                    .keyboardType(.URL)
+                                Button("播放") {
+                                    let url = importDirectURL
+                                        .trimmingCharacters(in: .whitespaces)
+                                    guard !url.isEmpty else { return }
+                                    showImportSheet = false
+                                    play(url)
+                                    showFullscreen = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(SublyTheme.canvas)
+            .navigationTitle("导入与直链播放")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showImportSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
     private func byteText(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     // MARK: - 设置
+
+    /// 实时字幕预览（原型设置页）：按当前字号/透明度/位置/模式渲染样例
+    private var filteredModels: [WhisperModel] {
+        WhisperModel.allCases.filter { model in
+            switch modelFilter {
+            case "已下载": return (captions.modelSizes[model] ?? 0) > 0
+            case "日语专用":
+                return model.label.contains("日语") || model.label.contains("Haas")
+                    || model.label.contains("kotoba") || model.label.contains("Zipformer")
+            case "流式": return model.label.contains("流式")
+            default: return true
+            }
+        }
+    }
+
+    private var captionPreviewCard: some View {
+        SectionCard(title: "实时字幕预览") {
+            SettingsCardRow(isLast: true) {
+                ZStack(alignment: position == .bottom ? .bottom : .top) {
+                    LinearGradient(colors: [Color(red: 0.08, green: 0.09, blue: 0.22),
+                                            Color(red: 0.16, green: 0.12, blue: 0.38),
+                                            Color.black],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                    VStack {
+                        HStack(spacing: 5) {
+                            Circle().fill(SublyTheme.ready).frame(width: 6, height: 6)
+                            Text("实时字幕预览 · \(String(format: "%+.2gs", captionDelay))")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.65))
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    VStack(spacing: 1) {
+                        if displayMode != .chineseOnly {
+                            Text("ねえ、この街の夜ってこんなに静かだったっけ。")
+                                .font(.system(size: max(fontSize - 4, 11)))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                        if displayMode != .originalOnly {
+                            Text("我说，这座城市的夜晚原来这么安静的吗。")
+                                .font(.system(size: fontSize, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Color.black.opacity(captionOpacity),
+                                in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 14)
+                    .padding(position == .bottom ? .bottom : .top, 14)
+                }
+                .frame(height: 150)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(Color.white.opacity(0.12),
+                                  lineWidth: SublyTheme.hairlineWidth))
+            }
+        }
+    }
 
     private var settingsTab: some View {
         NavigationStack {
@@ -1225,6 +2280,7 @@ struct ContentView: View {
                             .font(.system(size: 12))
                         }
                     }
+                    captionPreviewCard
                     SectionCard(title: "字幕识别") {
                         SettingsCardRow {
                             Toggle("字幕开关", isOn: $captionsOn)
@@ -1248,6 +2304,7 @@ struct ContentView: View {
                                 Text("15 秒").tag(15.0)
                                 Text("30 秒").tag(30.0)
                                 Text("60 秒").tag(60.0)
+                                Text("90 秒").tag(90.0)
                             }
                             .pickerStyle(.menu).frame(maxWidth: .infinity)
                         }
@@ -1294,7 +2351,7 @@ struct ContentView: View {
                                     Slider(value: Binding(get: { windowSeconds },
                                                       set: { windowSeconds = $0
                                                              windowManual = true }),
-                                           in: 2...10, step: 0.5)
+                                           in: 3...15, step: 0.5)
                                     Text(String(format: "%.1f秒", windowSeconds))
                                         .monospacedDigit() }
                                 Text("快模型（SenseVoice/Zipformer）建议 6 秒长句更完整；慢模型（kotoba 原版/Qwen3）窗口即段长，建议 10 秒；改动即时生效")
@@ -1374,11 +2431,12 @@ struct ContentView: View {
                             Picker("保留句数", selection: $keepCount) {
                                 Text("1 句（新句替换旧句）").tag(1)
                                 Text("2 句").tag(2)
+                                Text("3 句").tag(3)
                             }
                             .pickerStyle(.menu).frame(maxWidth: .infinity)
                         }
                         SettingsCardRow {
-                            HStack { Text("字号").frame(width: 72, alignment: .leading); Slider(value: $fontSize, in: 13...28, step: 1)
+                            HStack { Text("字号").frame(width: 72, alignment: .leading); Slider(value: $fontSize, in: 12...32, step: 1)
                                 Text("\(Int(fontSize))").monospacedDigit() }
                         }
                         SettingsCardRow {
@@ -1398,8 +2456,9 @@ struct ContentView: View {
                         }
                         SettingsCardRow(isLast: true) {
                             HStack { Text("字幕延迟").frame(width: 72, alignment: .leading)
-                                Slider(value: $captionDelay, in: -2...2, step: 0.25)
-                                Text(String(format: "%+.2gs", captionDelay)).monospacedDigit() }
+                                Slider(value: $captionDelay, in: -5...5, step: 0.25)
+                                Text(String(format: "%+.2gs", captionDelay)).monospacedDigit()
+                                Button("归零") { captionDelay = 0 }.font(.footnote) }
                         }
                     }
                     SectionCard(title: "模型管理",
@@ -1410,10 +2469,29 @@ struct ContentView: View {
                             }
                             .pickerStyle(.menu).frame(maxWidth: .infinity)
                         }
-                        ForEach(Array(WhisperModel.allCases.enumerated()),
+                        SettingsCardRow {
+                            HStack(spacing: 6) {
+                                ForEach(["全部", "已下载", "日语专用", "流式"], id: \.self) { tag in
+                                    Button { modelFilter = tag } label: {
+                                        Text(tag).font(.caption.weight(.medium))
+                                            .padding(.horizontal, 9).padding(.vertical, 4)
+                                            .background(modelFilter == tag
+                                                        ? SublyTheme.accent
+                                                        : Color.primary.opacity(0.06),
+                                                        in: Capsule())
+                                            .foregroundStyle(modelFilter == tag
+                                                             ? Color.white : Color.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Text("已装 \(captions.modelSizes.values.filter { $0 > 0 }.count) 个 · \(String(format: "%.2f", Double(captions.modelSizes.values.reduce(0, +)) / 1_000_000_000)) GB")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        ForEach(Array(filteredModels.enumerated()),
                                 id: \.element.id) { index, model in
                             SettingsCardRow(
-                                isLast: index == WhisperModel.allCases.count - 1) {
+                                isLast: index == filteredModels.count - 1) {
                                 modelRow(model)
                             }
                         }
@@ -1539,6 +2617,10 @@ struct ContentView: View {
     private func play(_ raw: String, headers: [String: String] = [:]) {
         let url = raw.trimmingCharacters(in: .whitespaces)
         guard !url.isEmpty else { return }
+        if let u = URL(string: url) {
+            let file = u.lastPathComponent.removingPercentEncoding ?? u.lastPathComponent
+            currentMediaTitle = file.isEmpty ? (u.host ?? url) : file
+        }
         vm.load(urlString: url, headers: headers)
         // 播放 artplayer 示例时自动加载官方参考字幕（调试对照）
         if url == ReferenceSubtitles.artplayerVideoURL, !reference.isLoaded {

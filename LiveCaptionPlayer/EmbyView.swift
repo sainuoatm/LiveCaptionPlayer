@@ -277,6 +277,15 @@ final class EmbyClient: ObservableObject {
     private static let itemFields =
         "MediaSources,Overview,ProductionYear,CommunityRating,OfficialRating,RunTimeTicks,Genres,ChildCount"
 
+    /// 继续观看（原型）：Emby Resume 接口，失败静默为空
+    func resumeItems() async -> [EmbyItem] {
+        let r: ItemsResponse? = try? await get(
+            "/Users/\(userId ?? "")/Items/Resume",
+            query: ["Fields": Self.itemFields, "Limit": "20",
+                    "MediaTypes": "Video"])
+        return r?.Items ?? []
+    }
+
     func libraries() async throws -> [EmbyItem] {
         let r: ItemsResponse = try await get("/Users/\(userId ?? "")/Views")
         return r.Items
@@ -531,6 +540,7 @@ struct EmbyTabView: View {
     @StateObject private var client = EmbyClient()
     var onPlay: (String, [String: String]) -> Void
     @State private var libraries: [EmbyItem] = []
+    @State private var resume: [EmbyItem] = []
     @State private var search = ""
     @State private var searchResults: [EmbyItem] = []
     @State private var loading = false
@@ -556,6 +566,9 @@ struct EmbyTabView: View {
                         } else if let loadError, libraries.isEmpty {
                             errorBlock(loadError) { Task { await loadLibraries() } }
                         } else {
+                            if !resume.isEmpty {
+                                posterSection(title: "继续观看", items: resume)
+                            }
                             posterSection(title: "媒体库", items: libraries)
                         }
                     } else {
@@ -614,7 +627,10 @@ struct EmbyTabView: View {
         guard client.isLoggedIn else { libraries = []; return }
         loading = true; loadError = nil
         defer { loading = false }
-        do { libraries = try await client.libraries() }
+        do {
+            libraries = try await client.libraries()
+            resume = await client.resumeItems()
+        }
         catch { loadError = "媒体库加载失败：\(error.localizedDescription)" }
     }
 

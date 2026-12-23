@@ -12,6 +12,9 @@ packages:
     exactVersion: "2.0.4"
   HaasCoreML:
     path: Packages/HaasCoreML
+  AMSMB2:
+    url: https://github.com/amosavian/AMSMB2
+    from: "4.0.0"
 targets:
   LiveCaptionPlayer:
     type: application
@@ -23,8 +26,8 @@ targets:
       path: LiveCaptionPlayer/Info.plist
       properties:
         CFBundleDisplayName: Subly
-        CFBundleShortVersionString: "0.1.42"
-        CFBundleVersion: "44"
+        CFBundleShortVersionString: "0.1.43"
+        CFBundleVersion: "45"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -33,7 +36,7 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSPhotoLibraryAddUsageDescription: 保存播放器截图到相册
-        NSLocalNetworkUsageDescription: 连接局域网内的 Emby 服务器浏览和播放媒体
+        NSLocalNetworkUsageDescription: 连接局域网内的 Emby / SMB / WebDAV 服务器浏览和播放媒体
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
     settings:
@@ -41,8 +44,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.huahua.LiveCaptionPlayer
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "0.1.42"
-        CURRENT_PROJECT_VERSION: "44"
+        MARKETING_VERSION: "0.1.43"
+        CURRENT_PROJECT_VERSION: "45"
         CODE_SIGNING_ALLOWED: NO
     dependencies:
       - package: WhisperKit
@@ -51,3 +54,6 @@ targets:
         product: sherpa-onnx
       - package: HaasCoreML
         product: HaasCoreML
+      - package: AMSMB2
+        product: AMSMB2
+        embed: true

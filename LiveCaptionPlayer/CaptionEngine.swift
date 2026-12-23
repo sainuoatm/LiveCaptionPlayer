@@ -508,7 +508,7 @@ final class CaptionEngine: ObservableObject {
     /// 系统提示去重：同类只记一次（换视频时清空）
     private var systemLogKeys = Set<String>()
     private var prefetchFrom: Double = 0
-    private var coveredUntil: Double = 0
+    @Published private(set) var coveredUntil: Double = 0
     private var prefetchFailed = false
     private var prefetchFinished = false
     private var loggedTimelineIds = Set<UUID>()

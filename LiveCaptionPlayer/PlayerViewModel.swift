@@ -12,6 +12,7 @@ final class PlayerViewModel: ObservableObject {
     @Published var errorMessage: String?
     /// 视频真实宽高比（宽/高），未知时 16:9；视频区按此自适应高度去黑边
     @Published var videoAspect: Double = 16.0 / 9.0
+    @Published var bufferedUntil: Double = 0
 
     let player = AVPlayer()
     private let tap = AudioTap()
@@ -20,6 +21,7 @@ final class PlayerViewModel: ObservableObject {
     private var currentURLString: String?
     private var currentAsset: AVURLAsset?
     private var currentHeaders: [String: String] = [:]
+    private var smbLoader: SMBResourceLoader?
     private var lastSavedSecond = -1
     private var pipController: AVPictureInPictureController?
     weak var playerLayer: AVPlayerLayer?
@@ -51,6 +53,9 @@ final class PlayerViewModel: ObservableObject {
                     if abs(aspect - self.videoAspect) > 0.01 {
                         self.videoAspect = aspect
                     }
+                }
+                if let range = self.player.currentItem?.loadedTimeRanges.first?.timeRangeValue {
+                    self.bufferedUntil = range.start.seconds + range.duration.seconds
                 }
                 self.saveProgressIfNeeded()
             }
@@ -84,6 +89,33 @@ final class PlayerViewModel: ObservableObject {
         scheduleTapInstall(on: item)
         // 进度记忆：同 URL 续播（离结尾太近则从头）
         if let saved = Self.savedProgress(for: currentURLString ?? ""), saved > 5 {
+            Task {
+                if let duration = try? await asset.load(.duration),
+                   duration.seconds.isFinite, saved < duration.seconds - 10 {
+                    self.seek(to: saved)
+                }
+            }
+        }
+        player.play()
+        player.rate = rate
+    }
+
+    /// SMB 流式播放：自定义资源加载器按 Range 从 NAS 读取，
+    /// 预识别与实时捕获走同一 asset
+    func loadSMB(asset: AVURLAsset, loader: SMBResourceLoader,
+                 displayURL: String) {
+        errorMessage = nil
+        smbLoader = loader
+        let item = AVPlayerItem(asset: asset)
+        currentURLString = displayURL
+        lastSavedSecond = -1
+        player.replaceCurrentItem(with: item)
+        currentAsset = asset
+        currentHeaders = [:]
+        captions?.reset()
+        captions?.startPrefetch(asset: asset, from: 0, headers: [:])
+        scheduleTapInstall(on: item)
+        if let saved = Self.savedProgress(for: displayURL), saved > 5 {
             Task {
                 if let duration = try? await asset.load(.duration),
                    duration.seconds.isFinite, saved < duration.seconds - 10 {
@@ -256,13 +288,19 @@ final class PlayerViewModel: ObservableObject {
 
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
+    var gravity: AVLayerVideoGravity = .resizeAspect
     var onLayer: ((AVPlayerLayer) -> Void)?
     func makeUIView(context: Context) -> PlayerUIView {
         let view = PlayerUIView(player: player)
-        if let layer = view.layer as? AVPlayerLayer { onLayer?(layer) }
+        if let layer = view.layer as? AVPlayerLayer {
+            layer.videoGravity = gravity
+            onLayer?(layer)
+        }
         return view
     }
-    func updateUIView(_ uiView: PlayerUIView, context: Context) {}
+    func updateUIView(_ uiView: PlayerUIView, context: Context) {
+        (uiView.layer as? AVPlayerLayer)?.videoGravity = gravity
+    }
 }
 
 final class PlayerUIView: UIView {
