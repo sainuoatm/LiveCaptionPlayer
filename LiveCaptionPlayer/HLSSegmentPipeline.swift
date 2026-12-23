@@ -162,6 +162,14 @@ final class HLSAudioSource: @unchecked Sendable {
     private func loadPlaylist() async throws {
         var url = playlistURL
         var text = try await fetchText(url, what: "播放列表")
+        guard text.contains("#EXTM3U") else {
+            // 200 但不是播放列表：多半是登录页/反代错误页，
+            // 把开头片段记进日志（脱敏 URL + 片段）方便定位
+            let snippet = String(text.prefix(120))
+                .replacingOccurrences(of: "\n", with: " ")
+            throw HLSError(code: 23,
+                           message: "播放列表内容不是 m3u8 url=\(PlaybackURLSanitizer.describe(url)) 开头=\(snippet)")
+        }
         // 主播放列表：优先独立音频 rendition（流量小），否则最高码率变体
         if text.contains("#EXT-X-STREAM-INF") || text.contains("#EXT-X-MEDIA:") {
             guard let variant = Self.pickVariant(text, base: url) else {
@@ -355,11 +363,13 @@ final class HLSAudioSource: @unchecked Sendable {
         do {
             (data, response) = try await session.data(for: request)
         } catch {
-            throw HLSError(code: 10, message: "\(what)下载失败：\(error.localizedDescription)",
+            throw HLSError(code: 10,
+                           message: "\(what)下载失败 url=\(PlaybackURLSanitizer.describe(url)) 错误=\(PlaybackURLSanitizer.describe(error))",
                            transient: true)
         }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw HLSError(code: 11, message: "\(what)下载失败 HTTP \(http.statusCode)",
+            throw HLSError(code: 11,
+                           message: "\(what)下载失败 HTTP \(http.statusCode) url=\(PlaybackURLSanitizer.describe(url))",
                            transient: http.statusCode >= 500)
         }
         return data

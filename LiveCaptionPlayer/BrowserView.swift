@@ -26,6 +26,7 @@ final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, 
         var isLoading = false
         var canGoBack = false
         var canGoForward = false
+        var isHome = true
         var label: String {
             if !title.isEmpty { return title }
             if let host = URL(string: addressText)?.host { return host }
@@ -71,8 +72,12 @@ final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, 
         tabs.append(tab)
         activeId = tab.id
         observe(tab)
-        if let url { view.load(URLRequest(url: url)) }
-        else { view.loadHTMLString(Self.homeHTML, baseURL: nil) }
+        if let url {
+            if let i = tabs.firstIndex(where: { $0.id == tab.id }) {
+                tabs[i].isHome = false
+            }
+            view.load(URLRequest(url: url))
+        }
     }
 
     func select(_ id: UUID) { activeId = id }
@@ -137,8 +142,17 @@ final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, 
             let q = raw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? raw
             target = URL(string: "https://www.bing.com/search?q=" + q)
         }
-        if let target { webView.load(URLRequest(url: target)) }
+        if let target {
+            if let i = activeIndex { tabs[i].isHome = false }
+            webView.load(URLRequest(url: target))
+        }
     }
+    func open(urlString: String) {
+        guard let url = URL(string: urlString) else { return }
+        if let i = activeIndex { tabs[i].isHome = false }
+        webView.load(URLRequest(url: url))
+    }
+    func stopLoading() { webView.stopLoading() }
     func goBack() { webView.goBack() }
     func goForward() { webView.goForward() }
     func reload() { webView.reload() }
@@ -260,377 +274,631 @@ final class BrowserViewModel: NSObject, ObservableObject, WKNavigationDelegate, 
     })();
     """
 
-    private static let homeHTML = """
-    <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
-    <style>body{font-family:-apple-system,sans-serif;padding:32px 20px;color:#333}
-    h2{font-size:20px}p{color:#888;line-height:1.6}</style></head><body>
-    <h2>内置浏览器</h2>
-    <p>在上方输入网址或关键词开始浏览。页面里检测到 mp4 / m3u8 视频时，底部会出现「用字幕播放器播放」按钮，点选即可带实时字幕播放。</p>
-    <p>注意：blob / MSE 加密流和 DRM 视频（如各大视频站会员播放）嗅探不到直链，只能播公开直链与普通 HLS。</p>
-    </body></html>
-    """
 }
 
 struct BrowserTabView: View {
     @ObservedObject var vm: BrowserViewModel
-    @State private var showCandidates = false
     @State private var showTabGrid = false
     @State private var showHistory = false
-    @State private var sniffCapsuleHidden = false
+    @State private var sniffDocked = false
+    @State private var sniffExpanded = false
+    @FocusState private var addressFocused: Bool
 
-    private var tabStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(vm.tabs) { tab in
-                    HStack(spacing: 4) {
-                        Text(tab.label).font(.caption).lineLimit(1)
-                            .frame(maxWidth: 110)
-                        if !tab.candidates.isEmpty {
-                            Text("\(tab.candidates.count)")
-                                .font(.caption2.bold()).foregroundStyle(.white)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(SublyTheme.accent, in: Capsule())
-                        }
-                        Button { vm.close(tab.id) } label: {
-                            Image(systemName: "xmark").font(.caption2.bold())
-                        }
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(tab.id == vm.activeId
-                                ? SublyTheme.accent.opacity(0.18)
-                                : Color.secondary.opacity(0.10),
-                                in: RoundedRectangle(cornerRadius: 9))
-                    .overlay(RoundedRectangle(cornerRadius: 9)
-                        .stroke(tab.id == vm.activeId ? SublyTheme.accent : .clear, lineWidth: 1))
-                    .onTapGesture { vm.select(tab.id) }
-                }
-                Button { vm.newTab() } label: {
-                    Image(systemName: "plus").font(.caption.bold())
-                        .padding(.horizontal, 10).padding(.vertical, 7)
-                        .background(Color.secondary.opacity(0.10),
-                                    in: RoundedRectangle(cornerRadius: 9))
-                }
-            }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-        }
-    }
+    private let bookmarks: [(name: String, url: String, badge: String)] = [
+        ("TVer 日剧", "https://tver.jp", "JP"),
+        ("YouTube", "https://www.youtube.com", "YT"),
+        ("ABEMA", "https://abema.tv", "AB"),
+        ("巴哈动画疯", "https://ani.gamer.com.tw", "TW"),
+        ("NicoNico", "https://www.nicovideo.jp", "NN"),
+        ("哔哩哔哩", "https://www.bilibili.com", "BL"),
+    ]
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                tabStrip
-                Divider()
-                HStack(spacing: 4) {
-                    Button { vm.goBack() } label: {
-                        Image(systemName: "chevron.left").frame(width: 32, height: 36)
-                    }.disabled(!vm.canGoBack)
-                    Button { vm.goForward() } label: {
-                        Image(systemName: "chevron.right").frame(width: 32, height: 36)
-                    }.disabled(!vm.canGoForward)
-                    HStack(spacing: 6) {
-                        Image(systemName: "lock.fill").font(.caption2)
-                            .foregroundStyle(.secondary)
-                        TextField("输入网址或搜索", text: Binding(get: { vm.addressText }, set: { vm.addressText = $0 }))
-                            .autocapitalization(.none).autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .submitLabel(.go)
-                            .onSubmit { vm.submitAddress() }
-                        if !vm.addressText.isEmpty {
-                            Button { vm.addressText = "" } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 10).frame(height: 38)
-                    .background(Color.secondary.opacity(0.12),
-                                in: RoundedRectangle(cornerRadius: 10))
-                    Button { vm.reload() } label: {
-                        Image(systemName: "arrow.clockwise").frame(width: 32, height: 36)
-                    }
-                }
-                .padding(.horizontal, 10).padding(.vertical, 8)
-
-                if vm.isLoading {
-                    ProgressView(value: vm.progress)
-                        .progressViewStyle(.linear)
-                }
-
-                ZStack(alignment: .bottom) {
+        VStack(spacing: 0) {
+            topBar
+            ZStack(alignment: .bottomTrailing) {
+                if showTabGrid {
+                    tabGrid
+                } else if vm.active?.isHome == true {
+                    homePage
+                } else {
                     WebViewRepresentable(webView: vm.webView).id(vm.activeId)
-                    if !vm.candidates.isEmpty {
-                        HStack {
-                            Spacer()
-                            if sniffCapsuleHidden {
-                                Button { sniffCapsuleHidden = false } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "chevron.left")
-                                        Text("\(vm.candidates.count)")
-                                            .font(.caption.bold())
-                                    }
-                                    .padding(.horizontal, 8).padding(.vertical, 10)
-                                    .background(SublyTheme.accent)
-                                    .foregroundStyle(.white)
-                                    .clipShape(Capsule())
-                                    .shadow(radius: 4)
-                                }
-                                .accessibilityLabel("展开嗅探胶囊")
-                            } else {
-                                HStack(spacing: 6) {
-                                    Button { showCandidates = true } label: {
-                                        Label("嗅探到 \(vm.candidates.count) 个视频",
-                                              systemImage: "captions.bubble.fill")
-                                            .font(.subheadline.bold())
-                                    }
-                                    Button { sniffCapsuleHidden = true } label: {
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.bold())
-                                    }
-                                    .accessibilityLabel("隐藏到侧边")
-                                }
-                                .padding(.horizontal, 14).padding(.vertical, 10)
-                                .background(SublyTheme.accent)
-                                .foregroundStyle(.white)
-                                .clipShape(Capsule())
-                                .shadow(radius: 4)
-                            }
-                        }
-                        .padding(.trailing, sniffCapsuleHidden ? 2 : 14)
-                        .padding(.bottom, 14)
-                        .animation(.easeInOut(duration: 0.2),
-                                   value: sniffCapsuleHidden)
-                    }
+                }
+                if !vm.candidates.isEmpty && !showTabGrid {
+                    sniffer
+                        .padding(.bottom, 96)
                 }
             }
-            .navigationTitle(vm.pageTitle.isEmpty ? "浏览器" : vm.pageTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 14) {
-                        Button { showHistory = true } label: {
-                            Image(systemName: "clock.arrow.circlepath")
+        }
+        .background(SublyTheme.canvas)
+        .sheet(isPresented: $showHistory) { historySheet }
+        .onAppear { vm.startIfNeeded() }
+        .onChange(of: vm.activeId) { _, _ in
+            sniffExpanded = false
+            sniffDocked = false
+        }
+    }
+
+    // MARK: - 顶部极简地址栏（原型：地址胶囊 + 历史方钮 + 标签计数方钮 / 次行导航）
+    private var topBar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: vm.isLoading ? "arrow.triangle.2.circlepath"
+                                  : (vm.addressText.hasPrefix("https") ? "lock.fill" : "globe"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .symbolEffect(.rotate, isActive: vm.isLoading)
+                    TextField("输入网址或搜索视频站点…",
+                              text: Binding(get: { vm.addressText },
+                                            set: { vm.addressText = $0 }))
+                        .font(.system(size: 13))
+                        .autocapitalization(.none).autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .submitLabel(.go)
+                        .focused($addressFocused)
+                        .onSubmit { vm.submitAddress() }
+                    if addressFocused && !vm.addressText.isEmpty {
+                        Button { vm.addressText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.secondary)
                         }
-                        .accessibilityLabel("浏览与播放记录")
-                        Button { showTabGrid = true } label: {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: "square.on.square")
-                                Text("\(vm.tabs.count)")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 4).padding(.vertical, 1)
-                                    .background(SublyTheme.accent, in: Capsule())
-                                    .offset(x: 8, y: -8)
-                            }
-                        }
-                        .accessibilityLabel("多标签管理")
                     }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .background(Color.primary.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(addressFocused
+                                  ? SublyTheme.accent.opacity(0.55)
+                                  : Color.primary.opacity(0.08),
+                                  lineWidth: addressFocused ? 1 : SublyTheme.hairlineWidth))
+
+                squareButton(icon: "clock.arrow.circlepath", active: false) {
+                    showHistory = true
+                }
+                .accessibilityLabel("浏览与播放记录")
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showTabGrid.toggle()
+                    }
+                } label: {
+                    Text("\(vm.tabs.count)")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(showTabGrid ? .white : .primary)
+                        .frame(width: 32, height: 32)
+                        .background(showTabGrid ? SublyTheme.accent
+                                    : Color.primary.opacity(0.05),
+                                    in: RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(showTabGrid ? SublyTheme.accent
+                                          : Color.primary.opacity(0.08),
+                                          lineWidth: SublyTheme.hairlineWidth))
+                }
+                .accessibilityLabel("多标签管理")
+            }
+
+            HStack(spacing: 14) {
+                Button { vm.goBack() } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .disabled(!vm.canGoBack)
+                .opacity(vm.canGoBack ? 1 : 0.3)
+                Button { vm.goForward() } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .disabled(!vm.canGoForward)
+                .opacity(vm.canGoForward ? 1 : 0.3)
+                Button {
+                    if vm.isLoading { vm.stopLoading() } else { vm.reload() }
+                } label: {
+                    Image(systemName: vm.isLoading ? "xmark" : "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                Spacer()
+                Text(vm.pageTitle.isEmpty
+                     ? (vm.active?.isHome == true ? "新标签页" : "")
+                     : vm.pageTitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 170)
+                Spacer()
+                Button {
+                    vm.newTab()
+                    showTabGrid = false
+                } label: {
+                    Text("+ 新标签")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(SublyTheme.accent)
                 }
             }
-            .sheet(isPresented: $showTabGrid) { tabGridSheet }
-            .sheet(isPresented: $showHistory) { historySheet }
-            .onAppear { vm.startIfNeeded() }
-            .sheet(isPresented: $showCandidates) {
-                NavigationStack {
-                    List(vm.candidates) { video in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Image(systemName: video.isHLS ? "antenna.radiowaves.left.and.right" : "film")
-                                    .foregroundStyle(SublyTheme.accent)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(video.displayName).font(.footnote).lineLimit(2).truncationMode(.middle)
-                                    Text(video.url).font(.caption2)
-                                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                                }
-                            }
-                            HStack(spacing: 8) {
-                                Button {
-                                    showCandidates = false
-                                    vm.play(video, mode: .floating)
-                                } label: {
-                                    Label("悬浮", systemImage: "pip.enter")
-                                }.buttonStyle(.bordered).frame(maxWidth: .infinity)
-                                Button {
-                                    showCandidates = false
-                                    vm.play(video, mode: .fullscreen)
-                                } label: {
-                                    Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
-                                }.buttonStyle(.bordered).frame(maxWidth: .infinity)
-                                Button {
-                                    showCandidates = false
-                                    vm.play(video)
-                                } label: {
-                                    Label("字幕播放器", systemImage: "captions.bubble.fill")
-                                }.buttonStyle(.borderedProminent).frame(maxWidth: .infinity)
-                            }
-                            .font(.footnote).controlSize(.small)
-                            .frame(maxWidth: .infinity)
-                        }
-                        .padding(.vertical, 2)
-                    }
-                    .navigationTitle("选择视频")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        Button("取消") { showCandidates = false }
-                    }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 4)
+            .padding(.top, 7)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .background(SublyTheme.surfaceCard)
+        .overlay(alignment: .bottom) {
+            if vm.isLoading {
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(SublyTheme.accent)
+                        .frame(width: geo.size.width * max(0.04, vm.progress),
+                               height: 2)
+                        .animation(.easeOut(duration: 0.25), value: vm.progress)
                 }
-                .presentationDetents([.medium, .large])
+                .frame(height: 2)
+            } else {
+                Divider()
             }
         }
     }
 
-    /// 标签页网格（原型多标签管理）：卡片切换/关闭/新建
-    private var tabGridSheet: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
-                                    GridItem(.flexible(), spacing: 12)],
-                          spacing: 12) {
-                    ForEach(vm.tabs) { tab in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Image(systemName: "safari")
+    private func squareButton(icon: String, active: Bool,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 14))
+                .foregroundStyle(active ? .white : .primary)
+                .frame(width: 32, height: 32)
+                .background(active ? SublyTheme.accent
+                            : Color.primary.opacity(0.05),
+                            in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.primary.opacity(0.08),
+                                  lineWidth: SublyTheme.hairlineWidth))
+        }
+    }
+
+    // MARK: - 起始页（原型 home：常用站点 3 列 + 最近播放）
+    private var homePage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("常用影音站点")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 8)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10),
+                                         count: 3), spacing: 10) {
+                    ForEach(bookmarks, id: \.name) { bm in
+                        Button { vm.open(urlString: bm.url) } label: {
+                            VStack(spacing: 6) {
+                                Text(bm.badge)
+                                    .font(.system(size: 12, weight: .bold))
                                     .foregroundStyle(SublyTheme.accent)
-                                Spacer()
-                                Button { vm.close(tab.id) } label: {
-                                    Image(systemName: "xmark.circle.fill")
+                                    .frame(width: 36, height: 36)
+                                    .background(SublyTheme.accent.opacity(0.14),
+                                                in: RoundedRectangle(cornerRadius: 12))
+                                Text(bm.name)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(SublyTheme.surfaceCard,
+                                        in: RoundedRectangle(cornerRadius: 16))
+                            .overlay(RoundedRectangle(cornerRadius: 16)
+                                .strokeBorder(Color.primary.opacity(0.07),
+                                              lineWidth: SublyTheme.hairlineWidth))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                let played = UserDefaults.standard.stringArray(forKey: "urlHistory") ?? []
+                if !played.isEmpty {
+                    Text("最近播放记录")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 20).padding(.bottom, 8)
+                    VStack(spacing: 8) {
+                        ForEach(Array(played.prefix(6)), id: \.self) { url in
+                            HStack(spacing: 10) {
+                                Image(systemName: "play.circle.fill")
+                                    .foregroundStyle(SublyTheme.accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(URL(string: url)?.host ?? url)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .lineLimit(1)
+                                    Text(url)
+                                        .font(.system(size: 10))
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer()
+                                Button { vm.onPlayVideo?(url, [:]) } label: {
+                                    Text("字幕播放")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(SublyTheme.accent)
+                                        .padding(.horizontal, 10).padding(.vertical, 5)
+                                        .background(SublyTheme.accent.opacity(0.14),
+                                                    in: Capsule())
                                 }
                             }
-                            Text(tab.label).font(.subheadline.weight(.medium))
-                                .lineLimit(2)
-                            Text(tab.addressText.isEmpty ? "新标签页" : tab.addressText)
-                                .font(.caption2).foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle)
-                            if !tab.candidates.isEmpty {
-                                Text("嗅探到 \(tab.candidates.count) 个视频")
-                                    .font(.caption2)
-                                    .foregroundStyle(SublyTheme.accent)
-                            }
+                            .padding(12)
+                            .background(SublyTheme.surfaceCard,
+                                        in: RoundedRectangle(cornerRadius: 16))
+                            .overlay(RoundedRectangle(cornerRadius: 16)
+                                .strokeBorder(Color.primary.opacity(0.07),
+                                              lineWidth: SublyTheme.hairlineWidth))
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .background(tab.id == vm.activeId
-                                    ? SublyTheme.accent.opacity(0.12)
+                    }
+                }
+
+                Text("页面里检测到 mp4 / m3u8 时右侧会出现嗅探胶囊，可悬浮、全屏或用字幕播放器播放。blob / MSE 加密流与 DRM 嗅探不到直链。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(3)
+                    .padding(.top, 20)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 110)
+        }
+        .background(SublyTheme.canvas)
+    }
+
+    // MARK: - 标签网格（原型内嵌网格，选中靛蓝描边 + 视频流绿标）
+    private var tabGrid: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("标签页 (\(vm.tabs.count))")
+                        .font(.system(size: 15, weight: .semibold))
+                    Spacer()
+                    Button {
+                        vm.newTab()
+                        showTabGrid = false
+                    } label: {
+                        Text("+ 新建标签")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(SublyTheme.accent, in: Capsule())
+                    }
+                }
+                .padding(.bottom, 12)
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                                    GridItem(.flexible(), spacing: 10)],
+                          spacing: 10) {
+                    ForEach(vm.tabs) { tab in
+                        let selected = tab.id == vm.activeId
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 4) {
+                                Text(tab.label)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                Spacer()
+                                Button { vm.close(tab.id) } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(4)
+                                }
+                            }
+                            VStack(spacing: 4) {
+                                Image(systemName: "globe")
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(.secondary.opacity(0.6))
+                                Text(tab.isHome ? "起始页书签"
+                                     : (URL(string: tab.addressText)?.host
+                                        ?? tab.addressText))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                                if !tab.candidates.isEmpty {
+                                    Text("\(tab.candidates.count) 个视频流")
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(SublyTheme.ready)
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(SublyTheme.ready.opacity(0.14),
+                                                    in: Capsule())
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 96)
+                            .background(Color.primary.opacity(0.05),
+                                        in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .padding(10)
+                        .background(selected ? SublyTheme.accent.opacity(0.10)
                                     : SublyTheme.surfaceCard,
                                     in: RoundedRectangle(cornerRadius: 16))
                         .overlay(RoundedRectangle(cornerRadius: 16)
-                            .strokeBorder(tab.id == vm.activeId
-                                          ? SublyTheme.accent.opacity(0.6)
-                                          : Color.primary.opacity(0.07),
-                                          lineWidth: SublyTheme.hairlineWidth))
+                            .strokeBorder(selected ? SublyTheme.accent
+                                          : Color.primary.opacity(0.08),
+                                          lineWidth: selected ? 1.2
+                                          : SublyTheme.hairlineWidth))
                         .contentShape(Rectangle())
                         .onTapGesture {
                             vm.select(tab.id)
                             showTabGrid = false
                         }
                     }
-                    Button {
-                        vm.newTab()
-                        showTabGrid = false
-                    } label: {
-                        VStack(spacing: 6) {
-                            Image(systemName: "plus.circle")
-                                .font(.title2).foregroundStyle(SublyTheme.accent)
-                            Text("新标签页").font(.subheadline)
-                                .foregroundStyle(.primary)
-                        }
-                        .frame(maxWidth: .infinity).padding(.vertical, 28)
-                        .background(SublyTheme.surfaceCard,
-                                    in: RoundedRectangle(cornerRadius: 16))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(16)
-            }
-            .background(SublyTheme.canvas)
-            .navigationTitle("标签页（\(vm.tabs.count)）")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showTabGrid = false }
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 110)
         }
-        .presentationDetents([.medium, .large])
+        .background(SublyTheme.canvas)
     }
 
-    /// 历史与缓存记录（原型）：浏览历史 + 播放历史，点击打开
+    // MARK: - 侧边嗅探胶囊（原型：深色玻璃胶囊 / 贴边半胶囊 / 展开面板）
+    @ViewBuilder
+    private var sniffer: some View {
+        if sniffExpanded {
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SublyTheme.ready)
+                    Text("嗅探源 (\(vm.candidates.count))")
+                        .font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    Button {
+                        sniffExpanded = false
+                        sniffDocked = true
+                    } label: {
+                        Text("贴边").font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Button { sniffExpanded = false } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.bottom, 8)
+                Divider()
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(vm.candidates) { video in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Text(video.displayName)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                    Text(video.isHLS ? "M3U8" : "MP4")
+                                        .font(.system(size: 9, weight: .bold,
+                                                      design: .monospaced))
+                                        .foregroundStyle(SublyTheme.accent)
+                                }
+                                HStack(spacing: 6) {
+                                    sniffAction("悬浮播", filled: false) {
+                                        sniffExpanded = false
+                                        vm.play(video, mode: .floating)
+                                    }
+                                    sniffAction("全屏开", filled: true) {
+                                        sniffExpanded = false
+                                        vm.play(video, mode: .fullscreen)
+                                    }
+                                    sniffAction("字幕播", filled: false) {
+                                        sniffExpanded = false
+                                        vm.play(video)
+                                    }
+                                }
+                            }
+                            .padding(8)
+                            .background(Color.primary.opacity(0.05),
+                                        in: RoundedRectangle(cornerRadius: 12))
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                .frame(maxHeight: 240)
+            }
+            .padding(10)
+            .frame(width: 252)
+            .background(.ultraThinMaterial,
+                        in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(Color.primary.opacity(0.12),
+                              lineWidth: SublyTheme.hairlineWidth))
+            .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
+            .padding(.trailing, 10)
+            .transition(.move(edge: .trailing).combined(with: .opacity))
+        } else if sniffDocked {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { sniffDocked = false }
+            } label: {
+                HStack(spacing: 1) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 11, weight: .bold))
+                    Text("\(vm.candidates.count)")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.vertical, 9)
+                .padding(.leading, 7).padding(.trailing, 4)
+                .background(SublyTheme.accent.opacity(0.92))
+                .clipShape(UnevenRoundedRectangle(
+                    topLeadingRadius: 999, bottomLeadingRadius: 999))
+                .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+            }
+            .accessibilityLabel("展开嗅探胶囊")
+            .transition(.move(edge: .trailing))
+        } else {
+            HStack(spacing: 0) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        sniffExpanded = true
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle().fill(SublyTheme.ready)
+                            .frame(width: 6, height: 6)
+                        Text("\(vm.candidates.count) 个视频流")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .padding(.horizontal, 11).padding(.vertical, 8)
+                }
+                Divider().frame(height: 16)
+                    .overlay(Color.white.opacity(0.15))
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        sniffDocked = true
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7).padding(.vertical, 8)
+                }
+                .accessibilityLabel("隐藏到侧边")
+            }
+            .foregroundStyle(.primary)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule()
+                .strokeBorder(SublyTheme.accent.opacity(0.35),
+                              lineWidth: SublyTheme.hairlineWidth))
+            .shadow(color: .black.opacity(0.22), radius: 12, y: 4)
+            .padding(.trailing, 10)
+            .transition(.move(edge: .trailing).combined(with: .opacity))
+        }
+    }
+
+    private func sniffAction(_ title: String, filled: Bool,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(filled ? .white : .primary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(filled ? SublyTheme.accent
+                            : Color.primary.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 9))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 历史 Sheet（原型分段：播放记录 / 浏览记录，卡片行）
     private var historySheet: some View {
-        let browse = UserDefaults.standard.stringArray(
-            forKey: "browserHistory") ?? []
-        let played = UserDefaults.standard.stringArray(
-            forKey: "urlHistory") ?? []
-        return NavigationStack {
-            List {
-                if !played.isEmpty {
-                    Section("播放记录") {
-                        ForEach(played, id: \.self) { url in
-                            Button {
-                                showHistory = false
-                                vm.onPlayVideo?(url, [:])
-                            } label: {
-                                Label(url, systemImage: "play.circle.fill")
-                                    .lineLimit(1).truncationMode(.middle)
-                                    .foregroundStyle(.primary)
-                            }
-                        }
-                    }
+        HistorySheet(vm: vm, dismiss: { showHistory = false })
+    }
+}
+
+private struct HistorySheet: View {
+    @ObservedObject var vm: BrowserViewModel
+    var dismiss: () -> Void
+    @State private var segment = 0
+    @State private var browse: [String] =
+        UserDefaults.standard.stringArray(forKey: "browserHistory") ?? []
+    private var played: [String] {
+        UserDefaults.standard.stringArray(forKey: "urlHistory") ?? []
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Picker("", selection: $segment) {
+                    Text("播放记录").tag(0)
+                    Text("浏览记录").tag(1)
                 }
-                Section("浏览记录") {
-                    if browse.isEmpty {
-                        Text("暂无浏览记录").foregroundStyle(.secondary)
-                    } else {
-                        ForEach(browse, id: \.self) { url in
-                            Button {
-                                showHistory = false
-                                vm.addressText = url
-                                vm.submitAddress()
-                            } label: {
-                                Label(url, systemImage: "safari")
-                                    .lineLimit(1).truncationMode(.middle)
-                                    .foregroundStyle(.primary)
+                .pickerStyle(.segmented)
+
+                ScrollView {
+                    VStack(spacing: 8) {
+                        if segment == 0 {
+                            if played.isEmpty { empty("暂无播放记录") }
+                            ForEach(played, id: \.self) { url in
+                                row(icon: "play.circle.fill", url: url,
+                                    actionTitle: "字幕播放") {
+                                    dismiss()
+                                    vm.onPlayVideo?(url, [:])
+                                }
                             }
-                        }
-                    }
-                }
-                Section("常用影音站点") {
-                    ForEach([("YouTube", "https://www.youtube.com"),
-                             ("哔哩哔哩", "https://www.bilibili.com"),
-                             ("TVer", "https://tver.jp"),
-                             ("ABEMA", "https://abema.tv")],
-                            id: \.0) { site in
-                        Button {
-                            showHistory = false
-                            vm.addressText = site.1
-                            vm.submitAddress()
-                        } label: {
-                            Label(site.0, systemImage: "play.rectangle")
-                                .foregroundStyle(.primary)
+                        } else {
+                            if browse.isEmpty { empty("暂无浏览记录") }
+                            ForEach(browse, id: \.self) { url in
+                                row(icon: "globe", url: url,
+                                    actionTitle: "打开") {
+                                    dismiss()
+                                    vm.open(urlString: url)
+                                }
+                            }
+                            if !browse.isEmpty {
+                                Button(role: .destructive) {
+                                    UserDefaults.standard.removeObject(
+                                        forKey: "browserHistory")
+                                    browse = []
+                                } label: {
+                                    Text("清空浏览记录")
+                                        .font(.system(size: 13))
+                                }
+                                .padding(.top, 6)
+                            }
                         }
                     }
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .background(SublyTheme.canvas)
             .navigationTitle("历史与缓存记录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { showHistory = false }
-                }
-                if !browse.isEmpty {
-                    ToolbarItem(placement: .destructiveAction) {
-                        Button("清空浏览记录", role: .destructive) {
-                            UserDefaults.standard.removeObject(
-                                forKey: "browserHistory")
-                            showHistory = false
-                        }
-                    }
+                    Button("关闭") { dismiss() }
                 }
             }
         }
         .presentationDetents([.medium, .large])
     }
 
+    private func empty(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 13))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 32)
+    }
+
+    private func row(icon: String, url: String, actionTitle: String,
+                     action: @escaping () -> Void) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(SublyTheme.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(URL(string: url)?.host ?? url)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                Text(url)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer()
+            Button(action: action) {
+                Text(actionTitle)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(SublyTheme.accent, in: RoundedRectangle(cornerRadius: 9))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(10)
+        .background(SublyTheme.surfaceCard,
+                    in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14)
+            .strokeBorder(Color.primary.opacity(0.07),
+                          lineWidth: SublyTheme.hairlineWidth))
+    }
 }
+
 
 /// 容器视图：切标签时把当前标签的 WKWebView 换入。
 /// 直接 return webView 会被 SwiftUI 复用旧视图，updateUIView 不换，

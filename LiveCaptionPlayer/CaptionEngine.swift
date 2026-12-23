@@ -446,6 +446,12 @@ final class CaptionEngine: ObservableObject {
     /// 快速出首句，缓存/预取重新领先后再动态拉大；
     /// 若 seek 落点本身有缓存连中，领先已成立则不降窗
     private var prefetchWarmupPending = true
+    /// 当前视频的预识别提前量上限（nil=不限）：Emby/Jellyfin 转码
+    /// HLS 的分片是 ffmpeg 按请求现生成的，预识别抢跑到播放位置
+    /// 前 60-120 秒要分片，会把转码任务反复拽到未来位置，AVPlayer
+    /// 当前分片反而断粮、表现为播不了/一直转圈。这类流把提前量
+    /// 钳到 24 秒（仍够字幕同步），CDN 型 HLS 不受影响。
+    private var prefetchAheadCap: Double?
     /// 自适应提前量：识别快自动扩大（基准×3，上限 120s）备足字幕+
     /// 翻译预取时间；识别慢自动收紧（基准×0.66，下限 15s）防落后
     /// 追赶式跳段；缓存连续命中再放大。翻译预取另有 45s 窗口限额度。
@@ -457,7 +463,9 @@ final class CaptionEngine: ObservableObject {
             else if ratio > 0.9 { factor = 0.66 }
         }
         if cacheHitStreak >= 3 { factor = max(factor, 4) }
-        return min(max(prefetchAhead * factor, 15), 120)
+        let ahead = min(max(prefetchAhead * factor, 15), 120)
+        if let cap = prefetchAheadCap { return min(ahead, cap) }
+        return ahead
     }
     /// 缓存查找用的模型标识（加载中用选中模型，命中不等模型就绪）
     private var cacheModel: WhisperModel? {
@@ -1399,6 +1407,17 @@ final class CaptionEngine: ObservableObject {
         prefetchOptions = headers.isEmpty
             ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
         prefetchHeaders = headers
+        // Emby/Jellyfin 转码 HLS 识别：/videos/{id}/master.m3u8 且
+        // 带 PlaySessionId/api_key（见 prefetchAheadCap 说明）
+        let urlLower = asset.url.absoluteString.lowercased()
+        let isMediaServerHLS = HLSAudioSource.isHLS(asset.url)
+            && urlLower.contains("/videos/")
+            && (urlLower.contains("playsessionid=") || urlLower.contains("api_key="))
+        prefetchAheadCap = isMediaServerHLS ? 24 : nil
+        if isMediaServerHLS {
+            addSystemLog(key: "prefetch-emby-cap",
+                         message: "[预识别提前量钳制：检测到媒体服务器转码 HLS，提前量上限 24s，避免抢跑未来分片拽走转码任务饿死播放器]")
+        }
         let sameVideo = lastPrefetchURLString == asset.url.absoluteString
         if !sameVideo {
             lastPrefetchURLString = asset.url.absoluteString

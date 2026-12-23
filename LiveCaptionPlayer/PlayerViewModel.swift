@@ -3,6 +3,53 @@ import AVKit
 import Photos
 import SwiftUI
 
+/// 播放日志 URL 脱敏：保留 scheme/host/路径/参数名（定位 401/403/404
+/// 与缺参数足够），api_key/PlaySessionId/token 等值一律打码，
+/// 绝不让凭据进调试日志（日志会被复制分享）。
+enum PlaybackURLSanitizer {
+    private static let sensitive: Set<String> = [
+        "api_key", "apikey", "playsessionid", "token", "access_token",
+        "x-emby-token", "deviceid", "userid", "tag", "signature", "key",
+    ]
+    static func describe(_ urlString: String) -> String {
+        guard let url = URL(string: urlString) else {
+            return "<无效URL 长度=\(urlString.count)>"
+        }
+        return describe(url)
+    }
+    static func describe(_ url: URL) -> String {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        else { return "\(url.scheme ?? "?")://\(url.host ?? "?")\(url.path)" }
+        comps.user = nil
+        comps.password = nil
+        if let items = comps.queryItems, !items.isEmpty {
+            comps.queryItems = items.map { item in
+                if sensitive.contains(item.name.lowercased()) {
+                    return URLQueryItem(name: item.name, value: "***")
+                }
+                let v = item.value ?? ""
+                return URLQueryItem(name: item.name,
+                                    value: v.count > 48 ? String(v.prefix(48)) + "…" : v)
+            }
+        }
+        return comps.string ?? url.path
+    }
+    /// NSError 全链：domain/code/描述 + underlying（AVPlayer 失败真因
+    /// 常埋在 NSUnderlyingError 里，只看 localizedDescription 定位不了）
+    static func describe(_ error: Error?) -> String {
+        guard let error else { return "无 error 对象" }
+        var parts: [String] = []
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let e = current, depth < 4 {
+            parts.append("\(e.domain) code=\(e.code) \(e.localizedDescription)")
+            current = e.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return parts.joined(separator: " ← ")
+    }
+}
+
 @MainActor
 final class PlayerViewModel: ObservableObject {
     @Published var isPlaying = false
@@ -27,6 +74,8 @@ final class PlayerViewModel: ObservableObject {
     weak var playerLayer: AVPlayerLayer?
     private var tapTask: Task<Void, Never>?
     private var tapInstalledTrackID: CMPersistentTrackID?
+    private var itemStatusObserver: NSKeyValueObservation?
+    private var loadSerial = 0
 
     init() {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -79,13 +128,25 @@ final class PlayerViewModel: ObservableObject {
             ])
         }
         let item = AVPlayerItem(asset: asset)
+        // HLS 转码流：让 AVPlayer 尽量多缓冲，Emby/Jellyfin 的 ffmpeg
+        // 按分片请求推进，缓冲太浅时预识别抢跑未来分片会把转码任务
+        // 反复拽走，播放端反而断粮
+        if url.pathExtension.lowercased() == "m3u8" {
+            item.preferredForwardBufferDuration = 30
+        }
         currentURLString = urlString.trimmingCharacters(in: .whitespaces)
         lastSavedSecond = -1
+        loadSerial += 1
+        let serial = loadSerial
         player.replaceCurrentItem(with: item)
         currentAsset = asset
         currentHeaders = headers
         captions?.reset()
         captions?.startPrefetch(asset: asset, from: 0, headers: headers)
+        captions?.logCapture(
+            key: "playback-load-\(serial)",
+            message: "[播放加载#\(serial) url=\(PlaybackURLSanitizer.describe(url)) 请求头=[\(headers.keys.sorted().joined(separator: ","))]（值不记日志；HLS 分片是否带头取决于系统，鉴权应主要靠 URL 内 api_key/PlaySessionId）]")
+        observeItemStatus(item, serial: serial)
         scheduleTapInstall(on: item)
         // 进度记忆：同 URL 续播（离结尾太近则从头）
         if let saved = Self.savedProgress(for: currentURLString ?? ""), saved > 5 {
@@ -109,9 +170,11 @@ final class PlayerViewModel: ObservableObject {
         let item = AVPlayerItem(asset: asset)
         currentURLString = displayURL
         lastSavedSecond = -1
+        loadSerial += 1
         player.replaceCurrentItem(with: item)
         currentAsset = asset
         currentHeaders = [:]
+        observeItemStatus(item, serial: loadSerial)
         captions?.reset()
         captions?.startPrefetch(asset: asset, from: 0, headers: [:])
         scheduleTapInstall(on: item)
@@ -127,6 +190,55 @@ final class PlayerViewModel: ObservableObject {
         player.rate = rate
     }
 
+    /// item 状态观察：ready 记时长/轨道，failed 把错误全链 +
+    /// AVPlayerItemErrorLog（HLS 的 HTTP 状态码在这里）+ 脱敏 URL
+    /// 一并进日志并显示到界面。旧版失败只在 tap 轮询里记一句
+    /// localizedDescription，全屏黑屏无任何可定位信息。
+    private func observeItemStatus(_ item: AVPlayerItem, serial: Int) {
+        itemStatusObserver?.invalidate()
+        itemStatusObserver = item.observe(\.status, options: [.new]) {
+            [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item else { return }
+                switch item.status {
+                case .readyToPlay:
+                    let d = item.duration.seconds
+                    self.captions?.logCapture(
+                        key: "playback-ready-\(serial)",
+                        message: "[播放就绪#\(serial) 时长=\(d.isFinite ? String(format: "%.1f", d) : "未知")s 画面=\(Int(item.presentationSize.width))x\(Int(item.presentationSize.height))]")
+                case .failed:
+                    self.reportPlaybackFailure(item: item, serial: serial)
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func reportPlaybackFailure(item: AVPlayerItem, serial: Int) {
+        let urlText = currentURLString.map(PlaybackURLSanitizer.describe)
+            ?? "<无URL>"
+        var detail = "[播放失败#\(serial) url=\(urlText) 错误=\(PlaybackURLSanitizer.describe(item.error))"
+        if let playerError = player.error {
+            detail += " player错误=\(PlaybackURLSanitizer.describe(playerError))"
+        }
+        // HLS 拉流的 HTTP 状态（401/403/404/500）只在 errorLog 里
+        if let events = item.errorLog()?.events, !events.isEmpty {
+            let lines = events.suffix(5).map { e in
+                "HTTP\(e.errorStatusCode) \(e.errorDomain) \(e.errorComment ?? "") uri=\(e.uri.map(PlaybackURLSanitizer.describe) ?? "-")"
+            }
+            detail += " errorLog=[\(lines.joined(separator: " | "))]"
+        } else {
+            detail += " errorLog=空（未发出/未记录 HTTP 请求，查地址可达性与本地网络权限）"
+        }
+        if let access = item.accessLog()?.events.last {
+            detail += " accessLog末条: uri=\(access.uri.map(PlaybackURLSanitizer.describe) ?? "-") 传输字节=\(access.numberOfBytesTransferred) 指示码率=\(Int(access.indicatedBitrate))"
+        }
+        detail += "]"
+        captions?.logCapture(key: "playback-failed-\(serial)", message: detail)
+        errorMessage = "播放失败：\(item.error?.localizedDescription ?? "未知错误")。详情已写入调试日志（错误域/码、HTTP 状态、脱敏 URL）。"
+    }
+
     /// 等 item readyToPlay 且音频轨加载后再挂 tap；轨道变化时重挂。
     /// HLS（尤其加密 HLS）轨道是异步出现的，过早挂 audioMix 会无效、
     /// 实时识别收不到 PCM。挂上后若长时间无 PCM，日志明确告警。
@@ -139,9 +251,7 @@ final class PlayerViewModel: ObservableObject {
                 if Task.isCancelled { return }
                 guard let self, self.player.currentItem === item else { return }
                 if item.status == .failed {
-                    self.captions?.logCapture(
-                        key: "item-failed",
-                        message: "[播放失败：\(item.error?.localizedDescription ?? "未知错误")，无音频可捕获]")
+                    // 失败详情由 observeItemStatus 统一记录（含 HTTP 状态）
                     return
                 }
                 let tracks = (try? await item.asset.loadTracks(withMediaType: .audio)) ?? []

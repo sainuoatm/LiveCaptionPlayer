@@ -324,77 +324,303 @@ final class EmbyClient: ObservableObject {
         return posterURL(item, maxHeight: 700)
     }
 
+    /// 播放请求头：X-Emby-Token + 带 Token 的 MediaBrowser 双头
+    /// （Emby 官方客户端同款）+ UA。注意 AVPlayer 对 HLS 分片是否
+    /// 透传自定义头不可靠，鉴权不能只靠头——URL 里必须自带
+    /// api_key/PlaySessionId（absolute/buildURL 保证补齐）。
     private var playHeaders: [String: String] {
-        var h = ["X-Emby-Authorization": authHeader,
-                 "Authorization": authHeader]
-        if let token { h["X-Emby-Token"] = token }
+        var h = ["User-Agent": "Subly/1.0 (iPhone; iOS)"]
+        if let token {
+            h["X-Emby-Token"] = token
+            let withToken = "MediaBrowser Client=\"Subly\", Device=\"iPhone\", DeviceId=\"\(deviceId)\", Version=\"1.0\", Token=\"\(token)\""
+            h["X-Emby-Authorization"] = withToken
+            h["Authorization"] = withToken
+        } else {
+            h["X-Emby-Authorization"] = authHeader
+            h["Authorization"] = authHeader
+        }
         return h
     }
 
-    /// 播放地址：先走官方 PlaybackInfo 协商，拿 PlaySessionId 与
-    /// MediaSources[].TranscodingUrl / DirectStreamUrl（服务器生成的
-    /// URL 自带 api_key 等参数）。旧版手拼 master.m3u8 缺 api_key、
-    /// PlaySessionId 且 MediaSourceId 误用 item.Id，服务器回 403，
-    /// AVPlayer 与预识别分片管线都播不了。协商失败才手拼兜底
-    /// （补齐 api_key/DeviceId/PlaySessionId/正确 MediaSourceId）。
-    /// 请求头同时带 token 双头，播放器与预识别共用同一份。
-    func playURL(_ item: EmbyItem, hls: Bool) async -> (String, [String: String]) {
+    /// 播放地址协商结果：url + 请求头 + 可进调试日志的诊断串
+    /// （协商成败/HTTP、源能力、选用哪条 URL、探活状态、脱敏 URL）。
+    /// 旧版 PlaybackInfo 失败被 try? 静默吞掉、直接走手拼兜底，
+    /// 播不了时日志里什么都没有，无从定位。
+    struct PlayTarget {
+        var url: String
+        var headers: [String: String]
+        var diagnostic: String
+    }
+
+    /// 先走官方 PlaybackInfo 协商（按目标模式声明 Enable*，让服务器
+    /// 给出对应形态的 URL），在全部 MediaSources 里优先选目标形态，
+    /// 缺失时退到服务器给的另一条 URL，最后才手拼。选定后探活一次：
+    /// 目标 URL 回 4xx/5xx 且有备选时自动换备选再探。探活只读
+    /// 播放列表/首字节，不下载媒体本体。
+    func playURL(_ item: EmbyItem, hls: Bool) async -> PlayTarget {
         let headers = playHeaders
-        if let info = try? await playbackInfo(item),
-           let source = info.MediaSources?.first {
-            if hls, let t = source.TranscodingUrl, !t.isEmpty {
-                return (absolute(t), headers)
+        var diag: [String] = [
+            "Emby播放协商 模式=\(hls ? "HLS转码" : "直链")",
+            "条目=\(item.Name) id=\(item.Id)",
+            "服务器=\(PlaybackURLSanitizer.describe(base))",
+            "登录态 token=\(token == nil ? "无!" : "有") userId=\(userId == nil ? "无!" : "有")",
+            "容器=\(item.MediaSources?.first?.Container ?? "未知")",
+        ]
+        var candidates: [(kind: String, url: String)] = []
+        var sessionId: String?
+        var sourceId = item.MediaSources?.first?.Id ?? item.Id
+        do {
+            let info = try await playbackInfo(item, hls: hls)
+            sessionId = info.PlaySessionId
+            let sources = info.MediaSources ?? []
+            diag.append("PlaybackInfo=成功 PlaySessionId=\(sessionId == nil ? "缺失!" : "有") 源数=\(sources.count)")
+            for (i, src) in sources.enumerated() {
+                diag.append("源\(i) id=\(src.Id ?? "-") 容器=\(src.Container ?? "-") DirectPlay=\(src.SupportsDirectPlay.map { $0 ? "true" : "false" } ?? "-") DirectStream=\(src.SupportsDirectStream.map { $0 ? "true" : "false" } ?? "-") Transcoding=\(src.SupportsTranscoding.map { $0 ? "true" : "false" } ?? "-") 转码协议=\(src.TranscodingSubProtocol ?? "-") TranscodingUrl=\(src.TranscodingUrl == nil ? "无" : "有") DirectStreamUrl=\(src.DirectStreamUrl == nil ? "无" : "有")")
             }
-            if !hls, let d = source.DirectStreamUrl, !d.isEmpty {
-                return (absolute(d), headers)
+            if let first = sources.first, let sid = first.Id { sourceId = sid }
+            // 优先目标形态；服务器没给目标形态时用另一条服务器 URL，
+            // 绝不先手拼（旧版直链模式缺 DirectStreamUrl 就手拼
+            // static 原文件，AVPlayer 解不了的编码直接黑屏；
+            // HLS 模式缺 TranscodingUrl 同理手拼缺参 master）
+            let preferred = hls ? sources.compactMap(\.TranscodingUrl)
+                                : sources.compactMap(\.DirectStreamUrl)
+            let fallback = hls ? sources.compactMap(\.DirectStreamUrl)
+                               : sources.compactMap(\.TranscodingUrl)
+            for u in preferred where !u.isEmpty {
+                candidates.append((hls ? "服务器TranscodingUrl" : "服务器DirectStreamUrl",
+                                   absolute(u, playSessionId: sessionId)))
             }
-            // 协商成功但缺对应 URL：用协商到的 session/source 手拼
-            return (buildURL(item, hls: hls,
-                             mediaSourceId: source.Id ?? item.Id,
-                             playSessionId: info.PlaySessionId), headers)
+            for u in fallback where !u.isEmpty {
+                candidates.append((hls ? "服务器DirectStreamUrl(兜底)" : "服务器TranscodingUrl(兜底)",
+                                   absolute(u, playSessionId: sessionId)))
+            }
+        } catch {
+            diag.append("PlaybackInfo=失败 \(PlaybackURLSanitizer.describe(error))（将手拼兜底）")
         }
-        return (buildURL(item, hls: hls,
-                         mediaSourceId: item.MediaSources?.first?.Id ?? item.Id,
-                         playSessionId: UUID().uuidString), headers)
+        candidates.append(("手拼兜底", buildURL(
+            item, hls: hls, mediaSourceId: sourceId,
+            playSessionId: sessionId ?? UUID().uuidString)))
+        // 去重保序
+        var seen = Set<String>()
+        candidates = candidates.filter { seen.insert($0.url).inserted }
+
+        for (index, cand) in candidates.enumerated() {
+            let probe = await probePlayable(cand.url, headers: headers)
+            diag.append("候选\(index + 1) \(cand.kind) url=\(PlaybackURLSanitizer.describe(cand.url)) 探活=\(probe.summary)")
+            if probe.ok || index == candidates.count - 1 {
+                diag.append("选用=\(cand.kind)")
+                return PlayTarget(url: cand.url, headers: headers,
+                                  diagnostic: "[" + diag.joined(separator: "；") + "]")
+            }
+            diag.append("候选\(index + 1) 探活失败，换下一候选")
+        }
+        // candidates 恒非空（手拼兜底），走到这里仅为满足编译器
+        let last = candidates[candidates.count - 1]
+        return PlayTarget(url: last.url, headers: headers,
+                          diagnostic: "[" + diag.joined(separator: "；") + "]")
     }
 
-    private func absolute(_ path: String) -> String {
-        var url = path.hasPrefix("http://") || path.hasPrefix("https://")
-            ? path : base + (path.hasPrefix("/") ? path : "/" + path)
-        // 服务器生成的转码 URL 一般已带 api_key；缺失时补上，
-        // 否则 AVPlayer 拉分片（不带自定义头）会被 403
-        if let token, !url.contains("api_key=") {
-            url += (url.contains("?") ? "&" : "?") + "api_key=\(token)"
+    /// 服务器返回的相对/绝对 URL 归一化到当前配置的服务器地址：
+    /// - 相对路径拼 base（base 可能带 /emby 反代前缀）
+    /// - 服务器已带 /emby 前缀而 base 也有时去重，避免 /emby/emby
+    /// - 绝对 URL 但 origin 与配置不同（服务器自报内网 IP/localhost
+    ///   与用户填的反代域名不一致）时改写 origin，保留路径与参数
+    /// - 补齐缺失的 api_key/DeviceId/PlaySessionId（AVPlayer 拉
+    ///   HLS 分片不保证带自定义头，URL 自带鉴权是硬要求）
+    private func absolute(_ path: String, playSessionId: String?) -> String {
+        var raw = path.trimmingCharacters(in: .whitespaces)
+        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+            if let comps = URLComponents(string: raw),
+               let baseComps = URLComponents(string: base),
+               comps.host != baseComps.host || comps.port != baseComps.port
+                || comps.scheme != baseComps.scheme {
+                var fixed = comps
+                fixed.scheme = baseComps.scheme
+                fixed.host = baseComps.host
+                fixed.port = baseComps.port
+                // base 带路径前缀（如 /emby）而服务器路径不带时补上
+                let prefix = baseComps.path
+                if !prefix.isEmpty, prefix != "/",
+                   !fixed.path.hasPrefix(prefix + "/"), fixed.path != prefix {
+                    fixed.path = prefix + fixed.path
+                }
+                raw = fixed.string ?? raw
+            }
+        } else {
+            var rel = raw.hasPrefix("/") ? raw : "/" + raw
+            if base.hasSuffix("/emby"), rel.hasPrefix("/emby/") {
+                rel = String(rel.dropFirst("/emby".count))
+            }
+            raw = base + rel
         }
-        return url
+        return ensuringAuthParams(raw, playSessionId: playSessionId)
     }
 
+    private func ensuringAuthParams(_ urlString: String,
+                                    playSessionId: String?) -> String {
+        guard var comps = URLComponents(string: urlString) else { return urlString }
+        var items = comps.queryItems ?? []
+        func has(_ name: String) -> Bool {
+            items.contains { $0.name.lowercased() == name.lowercased() }
+        }
+        if let token, !has("api_key"), !has("ApiKey") {
+            items.append(URLQueryItem(name: "api_key", value: token))
+        }
+        if !has("DeviceId") {
+            items.append(URLQueryItem(name: "DeviceId", value: deviceId))
+        }
+        if let playSessionId, !has("PlaySessionId") {
+            items.append(URLQueryItem(name: "PlaySessionId", value: playSessionId))
+        }
+        comps.queryItems = items
+        return comps.string ?? urlString
+    }
+
+    /// 手拼兜底（协商失败/服务器没给 URL 时）：参数按 Emby
+    /// DynamicHls 必填项补齐——旧版缺 Container（官方必填）、
+    /// VideoBitrate/AudioBitrate/TranscodingMaxAudioChannels，
+    /// 直链缺文件扩展名（AVPlayer 靠扩展名+MIME 判类型，无扩展名
+    /// 的 /stream 经常直接判不支持）。
     private func buildURL(_ item: EmbyItem, hls: Bool,
                           mediaSourceId: String,
                           playSessionId: String?) -> String {
-        var q = ["DeviceId=\(deviceId)",
-                 "MediaSourceId=\(mediaSourceId)"]
-        if let token { q.append("api_key=\(token)") }
-        if let playSessionId { q.append("PlaySessionId=\(playSessionId)") }
-        if hls {
-            q += ["VideoCodec=h264", "AudioCodec=aac",
-                  "TranscodingContainer=ts", "TranscodingProtocol=hls",
-                  "SegmentContainer=ts"]
-            return "\(base)/Videos/\(item.Id)/master.m3u8?\(q.joined(separator: "&"))"
+        var items = [
+            URLQueryItem(name: "DeviceId", value: deviceId),
+            URLQueryItem(name: "MediaSourceId", value: mediaSourceId),
+        ]
+        if let token { items.append(URLQueryItem(name: "api_key", value: token)) }
+        if let playSessionId {
+            items.append(URLQueryItem(name: "PlaySessionId", value: playSessionId))
         }
-        q.append("static=true")
-        return "\(base)/Videos/\(item.Id)/stream?\(q.joined(separator: "&"))"
+        let path: String
+        if hls {
+            items += [
+                URLQueryItem(name: "Container", value: "ts"),
+                URLQueryItem(name: "VideoCodec", value: "h264"),
+                URLQueryItem(name: "AudioCodec", value: "aac"),
+                URLQueryItem(name: "VideoBitrate", value: "20000000"),
+                URLQueryItem(name: "AudioBitrate", value: "384000"),
+                URLQueryItem(name: "TranscodingMaxAudioChannels", value: "2"),
+                URLQueryItem(name: "SegmentContainer", value: "ts"),
+                URLQueryItem(name: "MinSegments", value: "1"),
+                URLQueryItem(name: "BreakOnNonKeyFrames", value: "True"),
+                URLQueryItem(name: "h264-profile",
+                             value: "high,main,baseline,constrainedbaseline"),
+                URLQueryItem(name: "h264-level", value: "52"),
+            ]
+            path = "/Videos/\(item.Id)/master.m3u8"
+        } else {
+            items.append(URLQueryItem(name: "Static", value: "true"))
+            let ext = (item.MediaSources?.first?.Container ?? "mp4")
+                .lowercased()
+                .split(separator: ",").first.map(String.init) ?? "mp4"
+            let safeExt = ["mp4", "mov", "m4v", "mkv", "ts", "webm"].contains(ext)
+                ? ext : "mp4"
+            path = "/Videos/\(item.Id)/stream.\(safeExt)"
+        }
+        var comps = URLComponents(string: base + path)
+        comps?.queryItems = items
+        return comps?.string ?? (base + path)
     }
 
-    private func playbackInfo(_ item: EmbyItem) async throws -> PlaybackInfoResponse {
+    /// 探活：HLS 读 master 并跟一层 variant 到媒体列表，记录
+    /// HTTP 状态与分片 URL 是否自带 api_key/PlaySessionId（分片
+    /// 鉴权形态直接决定 AVPlayer 能否拉流）；直链发 Range 首字节
+    /// 请求只看状态。超时 12 秒，失败不抛错、只进诊断。
+    private func probePlayable(_ urlString: String,
+                               headers: [String: String])
+        async -> (ok: Bool, summary: String) {
+        guard let url = URL(string: urlString) else {
+            return (false, "URL无效")
+        }
+        let isHLS = url.pathExtension.lowercased() == "m3u8"
+        do {
+            let (status, ctype, text) = try await probeFetch(
+                url, headers: headers, range: isHLS ? nil : "bytes=0-1",
+                maxBytes: isHLS ? 262_144 : 1024)
+            var summary = "HTTP \(status) 类型=\(ctype ?? "-")"
+            guard (200...299).contains(status) else {
+                return (false, summary)
+            }
+            if isHLS {
+                guard text.contains("#EXTM3U") else {
+                    return (false, summary + " 但内容不是m3u8（前80字：\(String(text.prefix(80)).replacingOccurrences(of: "\n", with: " ")))")
+                }
+                summary += " master正常"
+                // 跟一层 variant，确认媒体列表与分片鉴权形态
+                if text.contains("#EXT-X-STREAM-INF"),
+                   let variant = Self.firstPlaylistURI(text),
+                   let variantURL = URL(string: variant, relativeTo: url)?.absoluteURL {
+                    let v = try await probeFetch(variantURL, headers: headers,
+                                                 range: nil, maxBytes: 262_144)
+                    summary += "；variant HTTP \(v.status)"
+                    guard (200...299).contains(v.status),
+                          v.text.contains("#EXTM3U") else {
+                        return (false, summary + " variant不可用")
+                    }
+                    summary += "；" + Self.segmentAuthSummary(v.text)
+                } else {
+                    summary += "；" + Self.segmentAuthSummary(text)
+                }
+            }
+            return (true, summary)
+        } catch {
+            return (false, "请求失败 \(PlaybackURLSanitizer.describe(error))")
+        }
+    }
+
+    private static func firstPlaylistURI(_ playlist: String) -> String? {
+        for rawLine in playlist.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty, !line.hasPrefix("#") { return line }
+        }
+        return nil
+    }
+
+    private static func segmentAuthSummary(_ mediaPlaylist: String) -> String {
+        guard let seg = firstPlaylistURI(mediaPlaylist) else {
+            return "媒体列表无分片行!"
+        }
+        let lower = seg.lowercased()
+        return "分片=\(String(PlaybackURLSanitizer.describe(seg).prefix(80)))… api_key=\(lower.contains("api_key=") || lower.contains("apikey=") ? "有" : "无") PlaySessionId=\(lower.contains("playsessionid=") ? "有" : "无")"
+    }
+
+    /// 只读状态与有限字节的 GET（bytes 流，读够即断，不下媒体本体）
+    private func probeFetch(_ url: URL, headers: [String: String],
+                            range: String?, maxBytes: Int) async throws
+        -> (status: Int, contentType: String?, text: String) {
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if let range { req.setValue(range, forHTTPHeaderField: "Range") }
+        let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+        let http = resp as? HTTPURLResponse
+        var data = Data()
+        data.reserveCapacity(min(maxBytes, 65_536))
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count >= maxBytes { break }
+        }
+        return (http?.statusCode ?? -1,
+                http?.value(forHTTPHeaderField: "Content-Type"),
+                String(data: data, encoding: .utf8) ?? "")
+    }
+
+    private func playbackInfo(_ item: EmbyItem, hls: Bool) async throws
+        -> PlaybackInfoResponse {
         var comps = URLComponents(string: base + "/Items/\(item.Id)/PlaybackInfo")!
         comps.queryItems = [URLQueryItem(name: "UserId", value: userId ?? "")]
         var req = URLRequest(url: comps.url!, timeoutInterval: 15)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         for (k, v) in playHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        // 字幕一律声明 External（含 ass/ssa）：Subly 用 AI 字幕，
+        // 不需要 Emby 字幕；若只声明 srt，默认轨是 ass/pgs 时服务器
+        // 会走烧录转码（SubtitleMethod=Encode），NAS 上首分片迟迟
+        // 不出，表现为一直播不了。SubtitleStreamIndex=-1 再兜一层。
         let profile: [String: Any] = [
+            "Name": "Subly iOS",
             "MaxStreamingBitrate": 40_000_000,
+            "MaxStaticBitrate": 40_000_000,
             "DirectPlayProfiles": [[
                 "Container": "mp4,mov,m4v", "Type": "Video",
                 "VideoCodec": "h264,hevc", "AudioCodec": "aac,mp3"]],
@@ -402,29 +628,67 @@ final class EmbyClient: ObservableObject {
                 "Container": "ts", "Type": "Video",
                 "VideoCodec": "h264", "AudioCodec": "aac",
                 "Protocol": "hls", "Context": "Streaming",
-                "MaxAudioChannels": "2"]],
-            "SubtitleProfiles": [["Format": "srt", "Method": "External"]],
+                "MaxAudioChannels": "2",
+                "MinSegments": 1, "SegmentLength": 6,
+                "BreakOnNonKeyFrames": true,
+                "TranscodeSeekInfo": "Auto",
+                "CopyTimestamps": false,
+                "EnableSubtitlesInManifest": false]],
+            "SubtitleProfiles": ["srt", "subrip", "ass", "ssa", "vtt", "pgs", "pgssub"]
+                .map { ["Format": $0, "Method": "External"] },
         ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
+        var body: [String: Any] = [
             "UserId": userId ?? "",
             "StartTimeTicks": 0,
             "IsPlayback": true,
             "AutoOpenLiveStream": true,
             "MaxStreamingBitrate": 40_000_000,
+            "SubtitleStreamIndex": -1,
+            // HLS 模式关 DirectPlay 逼服务器给 HLS 形态（remux 或
+            // 转码都行，DirectStream 保持开以便只换容器/音频时
+            // 不必全量转码）；直链模式全开、优先 DirectStreamUrl
+            "EnableDirectPlay": !hls,
+            "EnableDirectStream": true,
+            "EnableTranscoding": true,
+            "AllowVideoStreamCopy": true,
+            "AllowAudioStreamCopy": true,
             "DeviceProfile": profile,
-        ])
+        ]
+        if let sourceId = item.MediaSources?.first?.Id {
+            body["MediaSourceId"] = sourceId
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
         guard code == 200 else {
+            let snippet = String(data: data.prefix(200), encoding: .utf8) ?? ""
             throw NSError(domain: "Emby", code: code,
                           userInfo: [NSLocalizedDescriptionKey:
-                                     "PlaybackInfo HTTP \(code)"])
+                                     "PlaybackInfo HTTP \(code) \(snippet)"])
         }
         return try JSONDecoder().decode(PlaybackInfoResponse.self, from: data)
     }
+
+    /// 主按钮走直链还是 HLS：容器 + 编解码一起判。旧版只看容器，
+    /// mp4 装 hevc10bit/eac3/dts 也走直链，AVPlayer 直接失败；
+    /// MediaStreams 缺失时退回只看容器。
     func prefersHLS(_ item: EmbyItem) -> Bool {
-        let c = (item.MediaSources?.first?.Container ?? "").lowercased()
-        return !(c.contains("mp4") || c.contains("mov") || c.contains("m4v"))
+        guard let source = item.MediaSources?.first else { return true }
+        let c = (source.Container ?? "").lowercased()
+        guard c.contains("mp4") || c.contains("mov") || c.contains("m4v")
+        else { return true }
+        let streams = source.MediaStreams ?? []
+        if let video = streams.first(where: { $0.itemType == "Video" }),
+           let codec = video.Codec?.lowercased(),
+           !["h264", "hevc", "h265"].contains(codec) {
+            return true
+        }
+        if let audio = streams.first(where: { $0.itemType == "Audio" }),
+           let codec = audio.Codec?.lowercased(),
+           !["aac", "mp3"].contains(codec) {
+            return true
+        }
+        return false
     }
 }
 
@@ -439,9 +703,12 @@ struct PlaybackInfoResponse: Decodable {
     let MediaSources: [Source]?
     struct Source: Decodable {
         let Id: String?
+        let Container: String?
         let TranscodingUrl: String?
         let DirectStreamUrl: String?
+        let TranscodingSubProtocol: String?
         let SupportsDirectPlay: Bool?
+        let SupportsDirectStream: Bool?
         let SupportsTranscoding: Bool?
     }
 }
@@ -472,6 +739,15 @@ struct EmbyItem: Decodable, Identifiable, Hashable {
     struct MediaSource: Decodable, Hashable {
         let Id: String?
         let Container: String?
+        let MediaStreams: [MediaStream]?
+        struct MediaStream: Decodable, Hashable {
+            let Codec: String?
+            let itemType: String?
+            enum CodingKeys: String, CodingKey {
+                case Codec
+                case itemType = "Type"
+            }
+        }
     }
     var id: String { Id }
     var isFolder: Bool { ["CollectionFolder", "Folder", "BoxSet"].contains(itemType) }
@@ -538,7 +814,7 @@ enum EmbyKeychain {
 
 struct EmbyTabView: View {
     @StateObject private var client = EmbyClient()
-    var onPlay: (String, [String: String]) -> Void
+    var onPlay: (String, [String: String], String) -> Void
     @State private var libraries: [EmbyItem] = []
     @State private var resume: [EmbyItem] = []
     @State private var search = ""
@@ -846,7 +1122,7 @@ struct EmbyPosterCell: View {
 private struct EmbyItemsView: View {
     @ObservedObject var client: EmbyClient
     let parent: EmbyItem
-    var onPlay: (String, [String: String]) -> Void
+    var onPlay: (String, [String: String], String) -> Void
     @State private var items: [EmbyItem] = []
     @State private var loading = true
     @State private var loadError: String?
@@ -897,7 +1173,7 @@ private struct EmbyItemsView: View {
 private struct EmbyDetailView: View {
     @ObservedObject var client: EmbyClient
     let item: EmbyItem
-    var onPlay: (String, [String: String]) -> Void
+    var onPlay: (String, [String: String], String) -> Void
     @State private var detail: EmbyItem?
     @State private var seasons: [EmbyItem] = []
     @State private var selectedSeason: EmbyItem?
@@ -1158,9 +1434,9 @@ private struct EmbyDetailView: View {
     private func play(_ target: EmbyItem, hls: Bool) {
         playingId = target.Id
         Task {
-            let (url, headers) = await client.playURL(target, hls: hls)
+            let target2 = await client.playURL(target, hls: hls)
             playingId = nil
-            onPlay(url, headers)
+            onPlay(target2.url, target2.headers, target2.diagnostic)
         }
     }
 }

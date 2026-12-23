@@ -201,8 +201,13 @@ struct ContentView: View {
             BrowserTabView(vm: browser)
                 .tabItem { Label("浏览器", systemImage: "safari.fill") }
                 .tag(1)
-            EmbyTabView { url, headers in
+            EmbyTabView { url, headers, diagnostic in
                 // 统一全屏直开：不跳 Tab，退出停留在 Emby 页
+                // 协商诊断（成败/选用 URL/探活 HTTP）先进调试日志，
+                // 播不了时日志能直接定位卡在哪一段
+                captions.logCapture(
+                    key: "emby-negotiate-\(Int(Date().timeIntervalSince1970 * 1000))",
+                    message: diagnostic)
                 urlText = url
                 play(url, headers: headers)
                 showFullscreen = true
@@ -915,6 +920,16 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 16).padding(.top, 8)
                 Spacer()
+                if let error = vm.errorMessage {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Color.red.opacity(0.75),
+                                    in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 20).padding(.bottom, 90)
+                }
             }
             .zIndex(10)
         }
