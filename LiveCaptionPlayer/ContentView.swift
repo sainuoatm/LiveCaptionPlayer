@@ -690,60 +690,67 @@ struct ContentView: View {
                         }
                     }
                     if controlsVisible, !locked {
-                        captionQuickMenu
+                        // 精简：只留字幕开关 + 更多菜单。旋转/镜像/比例/
+                        // 定时/PiP/截图/微调收进菜单，不再一排图标挤画面，
+                        // 与快捷微调 Sheet 重复的入口也只留这一处
                         Button {
-                            videoRotation = (videoRotation + 90) % 360
-                            showHUD(icon: "rotate.right", text: "画面旋转 \(videoRotation)°")
-                            pokeControls()
-                        } label: { Image(systemName: "rotate.right") }
-                        .accessibilityLabel("画面旋转 90°")
-                        Button {
-                            videoMirrored.toggle()
-                            showHUD(icon: "arrow.left.and.right.righttriangle.left.righttriangle.right",
-                                    text: videoMirrored ? "镜像开" : "镜像关")
+                            captionsOn.toggle()
+                            showHUD(icon: captionsOn
+                                    ? "captions.bubble.fill" : "captions.bubble",
+                                    text: captionsOn ? "字幕开" : "字幕关")
                             pokeControls()
                         } label: {
-                            Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                            Image(systemName: captionsOn
+                                  ? "captions.bubble.fill" : "captions.bubble")
                         }
-                        .accessibilityLabel("水平镜像")
+                        .accessibilityLabel("字幕开关")
                         Menu {
-                            ForEach(["适应", "填充", "拉伸"], id: \.self) { mode in
-                                Button {
-                                    aspectModeRaw = mode
-                                    showHUD(icon: "aspectratio", text: "画面比例：\(mode)")
-                                } label: {
-                                    if aspectModeRaw == mode {
-                                        Label(mode, systemImage: "checkmark")
-                                    } else { Text(mode) }
+                            Button { showQuickSheet = true } label: {
+                                Label("字幕与模型微调", systemImage: "slider.horizontal.3")
+                            }
+                            Divider()
+                            Button {
+                                videoRotation = (videoRotation + 90) % 360
+                                showHUD(icon: "rotate.right",
+                                        text: "画面旋转 \(videoRotation)°")
+                            } label: { Label("画面旋转 90°", systemImage: "rotate.right") }
+                            Button {
+                                videoMirrored.toggle()
+                                showHUD(icon: "arrow.left.and.right.righttriangle.left.righttriangle.right",
+                                        text: videoMirrored ? "镜像开" : "镜像关")
+                            } label: {
+                                Label(videoMirrored ? "关闭镜像" : "水平镜像",
+                                      systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                            }
+                            Picker("画面比例", selection: $aspectModeRaw) {
+                                ForEach(["适应", "填充", "拉伸"], id: \.self) {
+                                    Text($0).tag($0)
                                 }
                             }
-                        } label: { Image(systemName: "aspectratio") }
-                        .accessibilityLabel("画面比例")
-                        Menu {
-                            ForEach([0, 15, 30, 45, 60], id: \.self) { m in
-                                Button(m == 0 ? "关闭" : "\(m) 分钟") {
-                                    setSleepTimer(minutes: m)
+                            Divider()
+                            Menu {
+                                ForEach([0, 15, 30, 45, 60], id: \.self) { m in
+                                    Button(m == 0 ? "关闭" : "\(m) 分钟") {
+                                        setSleepTimer(minutes: m)
+                                    }
                                 }
+                            } label: {
+                                Label(sleepMinutes > 0
+                                      ? "定时关闭（\(sleepMinutes) 分）" : "定时关闭",
+                                      systemImage: "moon.zzz")
                             }
-                        } label: {
-                            Image(systemName: sleepMinutes > 0
-                                  ? "moon.zzz.fill" : "moon.zzz")
-                        }
-                        .accessibilityLabel("定时关闭")
-                        Button { showQuickSheet = true } label: {
-                            Image(systemName: "slider.horizontal.3")
-                        }
-                        .accessibilityLabel("字幕与模型快捷微调")
-                        Button { vm.togglePictureInPicture() } label: {
-                            Image(systemName: "pip.enter")
-                        }
-                        Button {
-                            vm.captureScreenshot { message in
-                                showHUD(icon: "camera.fill", text: message)
+                            Button { vm.togglePictureInPicture() } label: {
+                                Label("画中画", systemImage: "pip.enter")
                             }
+                            Button {
+                                vm.captureScreenshot { message in
+                                    showHUD(icon: "camera.fill", text: message)
+                                }
+                            } label: { Label("截图", systemImage: "camera.fill") }
                         } label: {
-                            Image(systemName: "camera.fill")
+                            Image(systemName: "ellipsis.circle")
                         }
+                        .accessibilityLabel("更多")
                     }
                 }
                 .foregroundStyle(.white)
@@ -914,7 +921,6 @@ struct ContentView: View {
                             .shadow(radius: 3)
                     }
                     Spacer()
-                    captionQuickMenu.foregroundStyle(.white)
                     Button {
                         // 按实际方向切换，状态脱节时也不会点一次没反应
                         fullscreenLandscape = !OrientationController.isLandscapeNow
@@ -928,9 +934,6 @@ struct ContentView: View {
                             .contentShape(Rectangle())
                     }.foregroundStyle(.white)
                     .accessibilityLabel("切换横竖屏")
-                    Button { showFullscreen = false } label: {
-                        Image(systemName: "xmark.circle.fill").font(.title2)
-                    }.foregroundStyle(.white)
                 }
                 .padding(.horizontal, 16).padding(.top, 8)
                 Spacer()
@@ -1016,8 +1019,10 @@ struct ContentView: View {
                     Button("\(r, specifier: "%.2g")x") { vm.setRate(r) }
                 }
             }.font(.caption)
-            Button { showFullscreen = true } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
+            if !showFullscreen {
+                Button { showFullscreen = true } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                }
             }
         }
         }
