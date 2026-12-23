@@ -493,12 +493,12 @@ final class CaptionEngine: ObservableObject {
     /// 实时连续重复次数：连续重复才清上下文（窗口重叠的正常去重不清）
     private var realtimeDupStreak = 0
     /// 字幕在 segment 结束后再停留的宽限秒数，超时自动淡出（预识别/实时统一）
-    static let captionGraceSeconds: Double = 2
+    static let captionGraceSeconds: Double = 1.2
     /// 合并条目显示时长上限：碎片合并后 end 可能被拉到 13s，显示最长 8s 淡出
-    static let maxDisplaySeconds: Double = 8
+    static let maxDisplaySeconds: Double = 6
     /// 每条字幕最短显示秒数：滚动窗口每 3 秒刷一句时不许刚上屏就被换掉，
     /// 换句/淡出都等满 2 秒（预识别与实时统一，观感优化）
-    static let minDisplaySeconds: Double = 2
+    static let minDisplaySeconds: Double = 1.4
     /// 暂缓的碎片句：<4 字或未完句先不上屏，等下一窗口合并/补全后再上，
     /// 避免碎片单独闪现；等满一窗仍无下文则照常上屏（短应答不丢）
     private struct HeldCaption {
@@ -575,7 +575,7 @@ final class CaptionEngine: ObservableObject {
             : "预识别=关")
         parts.append("字幕缓存=\(captionCacheEnabled ? "开" : "关")")
         if loadedModel == .haasStream {
-            parts.append("Haas窗=动态随领先量(上次\(Int(lastHaasBatchSeconds))s)")
+            parts.append("Haas窗=动态随领先量上限20s(上次\(Int(lastHaasBatchSeconds))s)")
         }
         parts.append("翻译=\(translationEngineName)")
         parts.append("语言=\(language.rawValue)")
@@ -1539,7 +1539,8 @@ final class CaptionEngine: ObservableObject {
                 continue
             }
             let entry = TimedCaption(
-                start: caption.start, end: caption.end,
+                start: caption.start,
+                end: min(caption.end, caption.start + Self.sentenceDisplayCap(caption.original)),
                 original: caption.original, translated: caption.translated,
                 translatedSource: caption.translatedSource,
                 inferSeconds: caption.inferSeconds,
@@ -1665,7 +1666,8 @@ final class CaptionEngine: ObservableObject {
         // 不跑出目标太远（允许越过目标一档，与音频预取一致）
         let maxByTarget = max(1, Int(((target + CaptionCacheStore.segmentSeconds
             - segStart) / CaptionCacheStore.segmentSeconds).rounded(.up)))
-        desired = min(desired, maxByTarget, 9)
+        // 上限 20 秒：再大 phrase 跨度太粗、断句时间分配失真，上屏不流畅
+        desired = min(desired, maxByTarget, 2)
         // 不越过已有可用缓存段：低质量且提前量充足的段可一并重识别
         if captionCacheEnabled, let model = cacheModel, desired > 1 {
             for i in 1..<desired {
@@ -1920,10 +1922,11 @@ final class CaptionEngine: ObservableObject {
                             logTimelineDecision("识别完成但 epoch 已变，丢弃 \(segments.count) 句（窗 \(String(format: "%.0f", segStart + offset))s）")
                             break
                         }
-                        for seg in segments {
+                        for (segIndex, seg) in segments.enumerated() {
                             var segText = seg.text
                             var segStartTime = segStart + offset + seg.start
-                            let segEndTime = segStart + offset + max(seg.end, seg.start)
+                            var segEndTime = segStart + offset + max(seg.end, seg.start)
+                            var mergedFromHeld = false
                             // 暂缓的碎片与本句的关系：本句已包含碎片（变体补全）
                             // 则碎片作废只留更完整的一条；本句是碎片的续句则
                             // 合并后一起上屏；无关则先把碎片入队再处理本句
@@ -1934,11 +1937,15 @@ final class CaptionEngine: ObservableObject {
                                     heldPrefetch = nil
                                 } else if Self.shouldMerge(prevText: held.text,
                                                            prevEnd: held.end,
-                                                           nextStart: segStartTime)
+                                                           nextStart: segStartTime,
+                                                           maxNegativeGap: 2)
                                             || (Self.endsWithParticle(held.text)
-                                                && segStartTime - held.end < chunkStep + 1.5) {
+                                                && segStartTime - held.end >= -2
+                                                && segStartTime - held.end < 2.5) {
                                     segText = held.text + segText
                                     segStartTime = held.start
+                                    segEndTime = max(segEndTime, segStartTime)
+                                    mergedFromHeld = true
                                     heldPrefetch = nil
                                     logTimelineDecision("碎片合并续句后入队「\(String(segText.prefix(20)))」")
                                 } else {
@@ -1976,8 +1983,12 @@ final class CaptionEngine: ObservableObject {
                             // 正在显示的那条绝不被合并改写（变体不上屏替换）：
                             // 续句单独入队，上一条显示满最短时长后自然换句
                             if var last = timeline.last, last.id != shownTimelineId,
+                               !mergedFromHeld,
+                               last.end - last.start < Self.maxDisplaySeconds,
+                               Self.normalizedLength(last.original) + Self.normalizedLength(segText) <= 28,
                                Self.shouldMerge(prevText: last.original, prevEnd: last.end,
-                                                nextStart: segStartTime) {
+                                                nextStart: segStartTime,
+                                                maxNegativeGap: 1.5) {
                                 last.original += segText
                                 last.end = max(last.end, segEndTime)
                                 last.translated = nil
@@ -2000,7 +2011,8 @@ final class CaptionEngine: ObservableObject {
                             }
                             // 碎片短句（<4 字或未完句）暂缓入队，等下一窗口
                             // 合并/补全后再上屏，不单独闪现
-                            if Self.isFragment(segText) {
+                            if Self.isFragment(segText), !mergedFromHeld,
+                               segIndex == segments.count - 1 {
                                 heldPrefetch = HeldCaption(
                                     text: segText, start: segStartTime,
                                     end: segEndTime, infer: infer, ctx: ctx,
@@ -2900,10 +2912,18 @@ final class CaptionEngine: ObservableObject {
     /// 滚动窗口重叠时续句 start 比前句 end 早一个步进（如 6s 窗/3s 步进
     /// gap=-3），旧的 gap>-2.5 把续句挡在外面、两条碎片轮流上屏；
     /// 放宽到 -8，但前句 <6 字不合并（「ごめん」类短幻听别粘上下一句）
-    static func shouldMerge(prevText: String, prevEnd: Double, nextStart: Double) -> Bool {
+    static func shouldMerge(prevText: String, prevEnd: Double, nextStart: Double,
+                            maxNegativeGap: Double = 8) -> Bool {
         let gap = nextStart - prevEnd
-        return gap < 1.5 && gap > -8 && normalizedLength(prevText) >= 6
+        return gap < 1.5 && gap > -maxNegativeGap && normalizedLength(prevText) >= 6
             && isIncompleteSentence(prevText)
+    }
+
+    /// 单句显示时长上限（按发音权重估阅读/说话时长）：长句封顶 6s，
+    /// 短句不因 phrase 跨度含静音被拉长挂屏
+    static func sentenceDisplayCap(_ text: String) -> Double {
+        let weight = text.reduce(0.0) { $0 + charSpeechWeight($1) }
+        return min(max(1.2 + weight * 0.24, 2.0), maxDisplaySeconds)
     }
 
     /// 上下文复读去重：识别结果以 prompt（上一句）或其尾部片段开头时剥离，
@@ -2999,8 +3019,13 @@ final class CaptionEngine: ObservableObject {
             defer { haasBusy = false }
             let start = Date()
             do {
-                let live = try LiveSession(transcriber: haas, method: .stream,
-                                           mode: "verbatim")
+                // 短 phrase 定稿：停顿 0.5s 或最长 8s 就断，phrase 起止即
+                // 真实说话起止。默认配置(停顿1s/最长30s)整窗只出一句、
+                // 跨度含静音/长音，断句只能按字数摊，一句挂 12-20s
+                let live = try LiveSession(
+                    transcriber: haas, method: .stream, mode: "verbatim",
+                    phrases: PhraseConfig(pauseSeconds: 0.5, maxSeconds: 8,
+                                          cutSearchSeconds: 0))
                 // 分小块喂入模拟流式到达，step 增量解码
                 let stepSamples = sampleRate / 4
                 var idx = 0
@@ -3224,14 +3249,15 @@ final class CaptionEngine: ObservableObject {
         if !cur.trimmingCharacters(in: .whitespaces).isEmpty { parts.append(cur) }
         // 过长单句在读点/助词后拆，避免一行挂太久读不完
         parts = parts.flatMap { part -> [String] in
-            guard part.count > 20 else { return [part] }
+            guard part.count > 16 else { return [part] }
             var out: [String] = []
             var c = ""
             for ch in part {
                 c.append(ch)
                 let breakable = ch == "、" || ch == "，"
-                    || (part.count > 30 && "はがをにへとてで".contains(ch))
-                if breakable && c.count >= 8 {
+                    || "はがをにへとてで".contains(ch)
+                // 读点/助词后断；无可断处时 20 字硬断，防一句挂满整窗
+                if (breakable && c.count >= 7) || c.count >= 20 {
                     out.append(c); c = ""
                 }
             }
@@ -3243,7 +3269,9 @@ final class CaptionEngine: ObservableObject {
         }
         let span = max(end - start, 0)
         guard parts.count > 1, span > 0 else {
-            return [SegmentResult(text: text, start: start, end: end)]
+            // 单句也不占满 phrase 跨度（含静音/长音）：按字数封顶
+            return [SegmentResult(text: text, start: start,
+                                  end: min(end, start + sentenceDisplayCap(text)))]
         }
         // 权重按发音时长估：汉字约 1.6 拍、假名 1 拍、拉丁/数字
         // 0.6 拍，句末停顿加 3 拍；最短 0.9s 后按比例回收
@@ -3269,14 +3297,16 @@ final class CaptionEngine: ObservableObject {
                 }
             }
         }
+        // 起始按比例摊（近似真实说话点），结束按字数封顶：
+        // phrase 跨度里的静音不算进句子显示时长，句间留自然空白，
+        // 不再一句挂 12-20s、最后一句拉满到段尾
         var result: [SegmentResult] = []
         var t = start
         for (part, dur) in zip(parts, durations) {
-            result.append(SegmentResult(text: part, start: t, end: min(t + dur, end)))
+            let cappedEnd = min(t + dur, t + sentenceDisplayCap(part), end)
+            result.append(SegmentResult(text: part, start: t,
+                                        end: max(cappedEnd, t + 0.6)))
             t += dur
-        }
-        if !result.isEmpty {
-            result[result.count - 1].end = end
         }
         return result
     }
