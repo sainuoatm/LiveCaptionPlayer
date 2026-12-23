@@ -60,12 +60,16 @@ struct ContentView: View {
     @State private var copiedLog = false
     @State private var showFullscreen = false
     @State private var fullscreenLandscape = true
-    @State private var scrubbing = false
-    @State private var scrubValue = 0.0
-    @State private var controlsVisible = true
-    @State private var locked = false
+    /// 播放器 UI 协调器：四种形态共享旋转/镜像/锁定/标题/定时关闭
+    @State private var coordinator = SublyPlayerCoordinator()
+    @State private var scrubPreview: Double?
     @State private var hudText: String?
     @State private var hudIcon: String?
+    /// HUD 形态：居中卡片 / 顶部胶囊（长按倍速）/ 中央进度条（亮度·音量）
+    @State private var hudStyle: HUDStyle = .center
+    @State private var hudBarValue: Double?
+    @State private var hudBarColor: Color = .white
+    enum HUDStyle { case center, topCapsule, bar }
     @State private var hudTask: Task<Void, Never>?
     @State private var seekAccumulated = 0.0
     @State private var seekResetTask: Task<Void, Never>?
@@ -77,10 +81,6 @@ struct ContentView: View {
     @State private var modelToDelete: WhisperModel?
     @State private var modelNotice: String?
     @State private var showMiniPlayer = false
-    @State private var videoRotation = 0 // 0/90/180/270，仅旋转视频层
-    @State private var videoMirrored = false
-    @State private var miniOffset = CGSize.zero
-    @State private var miniDragStart = CGSize.zero
     @State private var activeMountId = "local"
     @State private var nasEntries: [NASEntry] = []
     @State private var nasPath = "/"
@@ -96,12 +96,7 @@ struct ContentView: View {
     @State private var mountSaving = false
     @State private var importDirectURL = ""
     @AppStorage("videoAspectMode") private var aspectModeRaw = "适应"
-    @State private var sleepMinutes = 0
-    @State private var sleepTask: Task<Void, Never>?
-    @State private var showQuickSheet = false
-    @State private var currentMediaTitle = ""
     @State private var modelFilter = "全部"
-    @State private var miniMuted = false
     @State private var mountsList: [StorageMount] = {
         guard let data = UserDefaults.standard.data(forKey: "storageMounts"),
               let list = try? JSONDecoder().decode([StorageMount].self, from: data)
@@ -140,21 +135,10 @@ struct ContentView: View {
         }
     }
 
-    private func setSleepTimer(minutes: Int) {
-        sleepMinutes = minutes
-        sleepTask?.cancel()
-        guard minutes > 0 else {
-            showHUD(icon: "moon.zzz", text: "已取消定时关闭")
-            return
-        }
-        showHUD(icon: "moon.zzz.fill", text: "定时关闭：\(minutes) 分钟后暂停")
-        sleepTask = Task {
-            try? await Task.sleep(nanoseconds: UInt64(minutes) * 60_000_000_000)
-            guard !Task.isCancelled else { return }
-            if vm.isPlaying { vm.togglePlay() }
-            sleepMinutes = 0
-            showHUD(icon: "moon.zzz.fill", text: "定时关闭已暂停播放")
-        }
+    private func setSleepTimer(_ option: SleepOption) {
+        let message = coordinator.setSleep(option)
+        showHUD(icon: option.isActive ? "moon.zzz.fill" : "moon.zzz",
+                text: message)
     }
 
     /// 导出双语 SRT 到 Documents 并弹共享表单（原型）
@@ -209,7 +193,7 @@ struct ContentView: View {
                     key: "emby-negotiate-\(Int(Date().timeIntervalSince1970 * 1000))",
                     message: diagnostic)
                 urlText = url
-                play(url, headers: headers)
+                play(url, headers: headers, source: "Emby")
                 showFullscreen = true
             }
                 .tabItem { Label("Emby", systemImage: "server.rack") }
@@ -235,10 +219,20 @@ struct ContentView: View {
             // 切到播放器时挂起浏览器媒体活动，避免后台占用拖慢识别
             browser.webView.setAllMediaPlaybackSuspended(tab == 0)
         }
-        if showMiniPlayer && selectedTab != 0 {
-            miniPlayer
+        // 全局跨页 PiP：5 个 Tab 持续悬浮，顶层叠加不挤压下层页面
+        if showMiniPlayer {
+            GlobalPiPOverlay(
+                vm: vm, captions: captions, title: coordinator.title,
+                gravity: videoGravity, captionsOn: captionsOn,
+                onExpand: {
+                    showMiniPlayer = false
+                    showFullscreen = true
+                },
+                onClose: {
+                    showMiniPlayer = false
+                    if vm.isPlaying { vm.togglePlay() }
+                })
                 .padding(.trailing, 12).padding(.bottom, 64)
-                .offset(miniOffset)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
         }
         }
@@ -355,85 +349,16 @@ struct ContentView: View {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
         }
-        .sheet(isPresented: $showQuickSheet) { quickSheet }
-    }
-
-    /// 悬浮小窗播放器：浏览器嗅探视频直接小窗播放，可拖动，
-    /// 点展开进播放器页/全屏（全套手势），关闭停止播放
-    private var miniPlayer: some View {
-        VStack(spacing: 0) {
-            ZStack(alignment: .bottom) {
-                PlayerLayerView(player: vm.player, gravity: videoGravity) { layer in
-                    vm.registerPlayerLayer(layer)
-                }
-                if captionsOn, let line = captions.lines.last,
-                   let translated = line.translated {
-                    Text(translated)
-                        .font(.caption2.bold()).foregroundStyle(.white)
-                        .lineLimit(1)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.black.opacity(0.55))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .padding(.bottom, 26).padding(.horizontal, 6)
-                }
-                VStack(spacing: 0) {
-                    HStack(spacing: 6) {
-                        Text("PiP · \(currentMediaTitle.isEmpty ? "Subly" : currentMediaTitle)")
-                            .font(.caption2.weight(.semibold)).lineLimit(1)
-                        Spacer()
-                        Button {
-                            miniMuted.toggle()
-                            vm.player.isMuted = miniMuted
-                        } label: {
-                            Image(systemName: miniMuted
-                                  ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        }
-                        .accessibilityLabel("静音切换")
-                    }
-                    .foregroundStyle(.white).font(.footnote.bold())
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(LinearGradient(colors: [.black.opacity(0.6), .clear],
-                                               startPoint: .top, endPoint: .bottom))
-                    Spacer()
-                }
-                HStack(spacing: 16) {
-                    Button { vm.togglePlay() } label: {
-                        Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill")
-                    }
-                    Spacer()
-                    Button {
-                        showMiniPlayer = false
-                        showFullscreen = true
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    }
-                    Button {
-                        showMiniPlayer = false
-                        if vm.isPlaying { vm.togglePlay() }
-                    } label: { Image(systemName: "xmark") }
-                }
-                .foregroundStyle(.white).font(.footnote.bold())
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(LinearGradient(colors: [.clear, .black.opacity(0.6)],
-                                           startPoint: .top, endPoint: .bottom))
+        .sheet(isPresented: $coordinator.showQuickSheet) { quickSheet }
+        .sheet(isPresented: $coordinator.showDebugSheet) {
+            PlayerDebugLogView(captions: captions, reference: reference,
+                               currentTime: vm.currentTime) {
+                coordinator.showDebugSheet = false
             }
-            .frame(width: 220, height: 124)
-            .background(Color.black)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .shadow(radius: 10)
-            .onTapGesture {
-                showMiniPlayer = false
-                showFullscreen = true
-            }
-            .gesture(
-                DragGesture(minimumDistance: 8)
-                    .onChanged { v in
-                        miniOffset = CGSize(
-                            width: min(max(miniDragStart.width + v.translation.width, -260), 12),
-                            height: min(max(miniDragStart.height + v.translation.height, -520), 12))
-                    }
-                    .onEnded { _ in miniDragStart = miniOffset }
-            )
+        }
+        .onChange(of: vm.currentTime) { _, time in
+            coordinator.checkSleepAtFinish(currentTime: time,
+                                           duration: vm.duration)
         }
     }
 
@@ -487,8 +412,12 @@ struct ContentView: View {
 
                 engineStatusRow
                     .padding(.horizontal, 12).padding(.top, 8)
-                if !captions.timeline.isEmpty { timelineCard }
-                if debugMode { debugPanel }
+                // 调试模式开=日志面板，关=双语时间轴（二选一，提示词 §7）
+                if debugMode {
+                    debugPanel
+                } else if !captions.timeline.isEmpty {
+                    timelineCard
+                }
 
                 historyList
                 }
@@ -504,21 +433,22 @@ struct ContentView: View {
             .onAppear {
                 vm.captions = captions
                 captions.videoTimeProvider = { [weak vm] in vm?.currentTime ?? 0 }
+                coordinator.bind(player: vm, captions: captions)
                 browser.onPlayVideo = { url, headers in
                     showMiniPlayer = false
                     urlText = url
-                    play(url, headers: headers)
+                    play(url, headers: headers, source: "浏览器嗅探")
                     showFullscreen = true
                 }
                 browser.onFloatVideo = { url, headers in
                     urlText = url
-                    play(url, headers: headers)
+                    play(url, headers: headers, source: "浏览器嗅探")
                     showMiniPlayer = true
                 }
                 browser.onFullscreenVideo = { url, headers in
                     showMiniPlayer = false
                     urlText = url
-                    play(url, headers: headers)
+                    play(url, headers: headers, source: "浏览器嗅探")
                     showFullscreen = true
                 }
                 applySettings()
@@ -528,28 +458,34 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 视频区与字幕叠加
+    // MARK: - 播放舞台（嵌入 / 全屏共用，EmbeddedPlayerStageView）
 
     @ViewBuilder
     private func videoArea(fullscreen: Bool) -> some View {
         ZStack(alignment: position == .bottom ? .bottom : .top) {
+            // 视频渲染层：独立承接旋转/镜像/比例变换
             GeometryReader { geo in
                 PlayerLayerView(player: vm.player, gravity: videoGravity) { layer in
                     vm.registerPlayerLayer(layer)
                 }
-                .frame(width: videoRotation % 180 == 0 ? geo.size.width : geo.size.height,
-                       height: videoRotation % 180 == 0 ? geo.size.height : geo.size.width)
-                .rotationEffect(.degrees(Double(videoRotation)))
-                .scaleEffect(x: videoMirrored ? -1 : 1, y: 1)
+                .frame(width: coordinator.rotation % 180 == 0
+                       ? geo.size.width : geo.size.height,
+                       height: coordinator.rotation % 180 == 0
+                       ? geo.size.height : geo.size.width)
+                .rotationEffect(.degrees(Double(coordinator.rotation)))
+                .scaleEffect(x: coordinator.mirrored ? -1 : 1, y: 1)
                 .frame(width: geo.size.width, height: geo.size.height)
                 .clipped()
             }
+            .background(Color.black)
+
+            // 手势层（锁屏态禁用，单击只提示已锁定）
             PlayerGestureOverlay(
                 onSingleTap: {
-                    if locked {
+                    if coordinator.locked {
                         showHUD(icon: "lock.fill", text: "已锁定")
                     } else {
-                        controlsVisible.toggle()
+                        coordinator.controlsVisible.toggle()
                         scheduleControlsHide()
                     }
                 },
@@ -569,7 +505,8 @@ struct ContentView: View {
                     longPressing = true
                     vm.setTemporaryRate(Float(longPressRate))
                     showHUD(icon: "forward.fill",
-                            text: "\(String(format: "%.2g", longPressRate))x 倍速中")
+                            text: "\(String(format: "%.2g", longPressRate))x 倍速播放中 >>",
+                            style: .topCapsule)
                 },
                 onLongPressEnded: {
                     longPressing = false
@@ -589,69 +526,32 @@ struct ContentView: View {
                     pokeControls()
                 },
                 onPanVertical: { isBrightness, value in
+                    // 中央 HUD：图标 + 进度条（亮度琥珀 / 音量靛蓝）+ 百分比
                     showHUD(icon: isBrightness ? "sun.max.fill" : "speaker.wave.2.fill",
-                            text: "\(isBrightness ? "亮度" : "音量") \(Int(value * 100))%")
+                            text: "\(isBrightness ? "亮度" : "音量") \(Int(value * 100))%",
+                            style: .bar, barValue: value,
+                            barColor: isBrightness ? .orange : SublyTheme.accent)
                 },
-                isLocked: locked
+                isLocked: coordinator.locked
             )
+
+            // 字幕叠加层：在变换层之外，旋转/镜像不影响，始终正向
             if captionsOn, !captions.lines.isEmpty || !captions.streamDraft.isEmpty {
-                VStack(spacing: 2) {
-                    ForEach(captions.lines) { line in
-                        VStack(spacing: 1) {
-                            if displayMode != .chineseOnly || line.translated == nil {
-                                Text(line.original)
-                                    .font(.system(size: max(fontSize - 4, 11)))
-                                    .foregroundStyle(.white.opacity(0.85))
-                                    .lineLimit(2).minimumScaleFactor(0.7)
-                            }
-                            if displayMode != .originalOnly, let translated = line.translated {
-                                Text(translated)
-                                    .font(.system(size: fontSize, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(2).minimumScaleFactor(0.7)
-                            }
-                        }
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 8).padding(.vertical, 2)
-                        .background(Color.black.opacity(captionOpacity))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .transition(.opacity)
-                    }
-                    // Haas 流式 draft 小字预览：日语暂定文本 + 增量译文
-                    // （Google/苹果节流翻译，定稿后正式字幕替换）
-                    if !captions.streamDraft.isEmpty {
-                        VStack(spacing: 1) {
-                            if displayMode != .chineseOnly
-                                || captions.streamDraftTranslation.isEmpty {
-                                Text(captions.streamDraft)
-                                    .font(.system(size: max(fontSize - 6, 10)))
-                                    .foregroundStyle(.white.opacity(0.6))
-                                    .lineLimit(2).minimumScaleFactor(0.7)
-                            }
-                            if displayMode != .originalOnly,
-                               !captions.streamDraftTranslation.isEmpty {
-                                Text(captions.streamDraftTranslation)
-                                    .font(.system(size: max(fontSize - 4, 11),
-                                                  weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.85))
-                                    .lineLimit(2).minimumScaleFactor(0.7)
-                            }
-                        }
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 8).padding(.vertical, 2)
-                        .background(Color.black.opacity(captionOpacity * 0.7))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
-                }
-                // 换句淡入淡出平滑过渡（配合最短显示 2 秒，不闪换）
+                SubtitleOverlayView(
+                    lines: captions.lines,
+                    draft: captions.streamDraft,
+                    draftTranslation: captions.streamDraftTranslation,
+                    displayMode: displayMode,
+                    fontSize: fontSize, opacity: captionOpacity)
                 .animation(.easeInOut(duration: 0.35),
                            value: captions.lines.map(\.id))
                 .padding(position == .bottom ? .bottom : .top,
                          position == .bottom
-                             ? ((controlsVisible || !vm.isPlaying) ? 52 : 10)
-                             : 10)
+                             ? ((coordinator.controlsVisible || !vm.isPlaying) && !coordinator.locked ? 118 : 10)
+                             : (fullscreen && coordinator.controlsVisible && !coordinator.locked ? 64 : 10))
                 .padding(.horizontal, 20)
-                .animation(.easeInOut(duration: 0.2), value: controlsVisible)
+                .animation(.easeInOut(duration: 0.2),
+                           value: coordinator.controlsVisible)
                 .offset(y: captionOffsetY)
                 .gesture(
                     DragGesture(minimumDistance: 6)
@@ -662,105 +562,54 @@ struct ContentView: View {
                         .onEnded { _ in captionDragStart = nil }
                 )
             }
-            // HUD 提示（倍速/快进/亮度/音量/seek 预览）
+
+            // HUD（倍速顶部胶囊 / 亮度音量中央条 / 其余居中卡片）
             if let hudText {
-                VStack(spacing: 4) {
-                    if let hudIcon { Image(systemName: hudIcon).font(.title2) }
-                    Text(hudText).font(.subheadline.bold().monospacedDigit())
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(Color.black.opacity(0.55))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                .allowsHitTesting(false)
+                hudView(text: hudText)
+                    .allowsHitTesting(false)
             }
-            // 右上角快捷按钮：锁定/字幕/画中画/截图
-            VStack {
-                HStack(spacing: 14) {
+
+            // 截屏快门闪烁
+            if coordinator.screenshotFlash {
+                Color.white.opacity(0.85)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+
+            // 左侧防误触锁屏：垂直居中，锁定态只留此钮
+            if coordinator.controlsVisible || coordinator.locked {
+                HStack {
+                    GlassIconButton(
+                        systemName: coordinator.locked ? "lock.fill" : "lock.open.fill",
+                        active: coordinator.locked,
+                        label: coordinator.locked ? "解锁" : "锁定屏幕") {
+                        coordinator.locked.toggle()
+                        showHUD(icon: coordinator.locked ? "lock.fill" : "lock.open.fill",
+                                text: coordinator.locked ? "已锁定" : "已解锁")
+                        pokeControls()
+                    }
+                    .padding(.leading, 12)
                     Spacer()
-                    if controlsVisible || locked {
-                        Button {
-                            locked.toggle()
-                            showHUD(icon: locked ? "lock.fill" : "lock.open.fill",
-                                    text: locked ? "已锁定" : "已解锁")
-                            pokeControls()
-                        } label: {
-                            Image(systemName: locked ? "lock.fill" : "lock.open.fill")
-                        }
-                    }
-                    if controlsVisible, !locked {
-                        // 精简：只留字幕开关 + 更多菜单。旋转/镜像/比例/
-                        // 定时/PiP/截图/微调收进菜单，不再一排图标挤画面，
-                        // 与快捷微调 Sheet 重复的入口也只留这一处
-                        Button {
-                            captionsOn.toggle()
-                            showHUD(icon: captionsOn
-                                    ? "captions.bubble.fill" : "captions.bubble",
-                                    text: captionsOn ? "字幕开" : "字幕关")
-                            pokeControls()
-                        } label: {
-                            Image(systemName: captionsOn
-                                  ? "captions.bubble.fill" : "captions.bubble")
-                        }
-                        .accessibilityLabel("字幕开关")
-                        Menu {
-                            Button { showQuickSheet = true } label: {
-                                Label("字幕与模型微调", systemImage: "slider.horizontal.3")
-                            }
-                            Divider()
-                            Button {
-                                videoRotation = (videoRotation + 90) % 360
-                                showHUD(icon: "rotate.right",
-                                        text: "画面旋转 \(videoRotation)°")
-                            } label: { Label("画面旋转 90°", systemImage: "rotate.right") }
-                            Button {
-                                videoMirrored.toggle()
-                                showHUD(icon: "arrow.left.and.right.righttriangle.left.righttriangle.right",
-                                        text: videoMirrored ? "镜像开" : "镜像关")
-                            } label: {
-                                Label(videoMirrored ? "关闭镜像" : "水平镜像",
-                                      systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
-                            }
-                            Picker("画面比例", selection: $aspectModeRaw) {
-                                ForEach(["适应", "填充", "拉伸"], id: \.self) {
-                                    Text($0).tag($0)
-                                }
-                            }
-                            Divider()
-                            Menu {
-                                ForEach([0, 15, 30, 45, 60], id: \.self) { m in
-                                    Button(m == 0 ? "关闭" : "\(m) 分钟") {
-                                        setSleepTimer(minutes: m)
-                                    }
-                                }
-                            } label: {
-                                Label(sleepMinutes > 0
-                                      ? "定时关闭（\(sleepMinutes) 分）" : "定时关闭",
-                                      systemImage: "moon.zzz")
-                            }
-                            Button { vm.togglePictureInPicture() } label: {
-                                Label("画中画", systemImage: "pip.enter")
-                            }
-                            Button {
-                                vm.captureScreenshot { message in
-                                    showHUD(icon: "camera.fill", text: message)
-                                }
-                            } label: { Label("截图", systemImage: "camera.fill") }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                        .accessibilityLabel("更多")
-                    }
                 }
-                .foregroundStyle(.white)
-                .shadow(radius: 3)
-                .padding(.horizontal, 14).padding(.top, fullscreen ? 44 : 10)
-                Spacer()
+                .frame(maxHeight: .infinity, alignment: .center)
             }
-            // 播放控制叠加层：单击显隐、播放中 4 秒自动隐藏，
-            // 不再占视频下方整行把画面挤小
-            if (controlsVisible || !vm.isPlaying), !locked {
+
+            // 顶部栏：全屏为完整 HUD，嵌入为精简版
+            if coordinator.controlsVisible, !coordinator.locked {
+                VStack(spacing: 0) {
+                    if fullscreen {
+                        fullscreenTopBar
+                    } else {
+                        embeddedTopBar
+                    }
+                    Spacer()
+                }
+                .transition(.opacity)
+            }
+
+            // 底部 HUD：引擎状态行 + 三层进度 + 播控行
+            if (coordinator.controlsVisible || !vm.isPlaying), !coordinator.locked {
                 VStack(spacing: 0) {
                     Spacer()
                     if !vm.isPlaying {
@@ -770,26 +619,410 @@ struct ContentView: View {
                                 .foregroundStyle(.white.opacity(0.9))
                                 .shadow(radius: 6)
                         }
+                        .accessibilityLabel("播放")
                         Spacer()
                     }
-                    controlBar
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.top, 18).padding(.bottom, fullscreen ? 18 : 8)
-                        .background(
-                            LinearGradient(
-                                colors: [.clear, .black.opacity(0.55)],
-                                startPoint: .top, endPoint: .bottom))
+                    bottomHUD(fullscreen: fullscreen)
                 }
                 .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: controlsVisible)
+        .animation(.easeInOut(duration: 0.2), value: coordinator.controlsVisible)
+        .animation(.easeOut(duration: 0.15), value: coordinator.screenshotFlash)
     }
 
-    private func showHUD(icon: String, text: String, sticky: Bool = false) {
+    @ViewBuilder
+    private func hudView(text: String) -> some View {
+        switch hudStyle {
+        case .topCapsule:
+            VStack {
+                HStack(spacing: 6) {
+                    if let hudIcon { Image(systemName: hudIcon) }
+                    Text(text).font(.subheadline.bold().monospacedDigit())
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.12),
+                                                lineWidth: 0.5))
+                Spacer()
+            }
+            .padding(.top, 56)
+            .frame(maxWidth: .infinity)
+        case .bar:
+            VStack(spacing: 8) {
+                if let hudIcon {
+                    Image(systemName: hudIcon).font(.title2)
+                }
+                if let value = hudBarValue {
+                    Capsule().fill(Color.white.opacity(0.25))
+                        .frame(width: 140, height: 5)
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(hudBarColor)
+                                .frame(width: 140 * min(max(value, 0), 1),
+                                       height: 5)
+                        }
+                }
+                Text(text).font(.subheadline.bold().monospacedDigit())
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 18).padding(.vertical, 12)
+            .background(Color.black.opacity(0.55))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        case .center:
+            VStack(spacing: 4) {
+                if let hudIcon { Image(systemName: hudIcon).font(.title2) }
+                Text(text).font(.subheadline.bold().monospacedDigit())
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .background(Color.black.opacity(0.55))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        }
+    }
+
+    /// 全屏顶部 HUD：返回 + 标题/来源 + 旋转/方向/日志/PiP/定时/截屏
+    private var fullscreenTopBar: some View {
+        HStack(spacing: 8) {
+            Button { showFullscreen = false } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(
+                        Color.white.opacity(0.12), lineWidth: 0.5))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("退出全屏并返回原页面")
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(coordinator.title.isEmpty ? "Subly" : coordinator.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white).lineLimit(1)
+                if !coordinator.sourceLabel.isEmpty || vm.duration > 0 {
+                    Text(sourceSubtitle)
+                        .font(.caption2).foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+            }
+            .shadow(radius: 3)
+
+            Spacer()
+
+            GlassIconButton(
+                systemName: "rotate.right",
+                active: coordinator.rotation != 0,
+                badge: coordinator.rotation == 0 ? nil : "\(coordinator.rotation)°",
+                label: "画面旋转 90 度") {
+                coordinator.rotate90()
+                showHUD(icon: "rotate.right",
+                        text: "画面旋转 \(coordinator.rotation)°")
+                pokeControls()
+            }
+            GlassIconButton(
+                systemName: fullscreenLandscape
+                    ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate",
+                label: "切换横竖屏") {
+                fullscreenLandscape = !OrientationController.isLandscapeNow
+                OrientationController.set(fullscreenLandscape ? .landscape : .portrait)
+                showHUD(icon: "rectangle.portrait.rotate",
+                        text: fullscreenLandscape ? "横屏" : "竖屏")
+                pokeControls()
+            }
+            GlassIconButton(systemName: "terminal", label: "识别调试日志") {
+                coordinator.showDebugSheet = true
+                pokeControls()
+            }
+            GlassIconButton(systemName: "pip.enter", label: "画中画小窗") {
+                // 收缩为全局可拖拽小窗，退出全屏停留在原页面
+                showFullscreen = false
+                showMiniPlayer = true
+            }
+            sleepMenuButton
+            GlassIconButton(systemName: "camera", label: "截屏") {
+                takeScreenshot()
+                pokeControls()
+            }
+        }
+        .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 18)
+        .background(LinearGradient(
+            colors: [.black.opacity(0.85), .clear],
+            startPoint: .top, endPoint: .bottom))
+    }
+
+    private var sourceSubtitle: String {
+        var parts: [String] = []
+        if !coordinator.sourceLabel.isEmpty { parts.append(coordinator.sourceLabel) }
+        if vm.duration > 0 { parts.append(format(vm.duration)) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// 嵌入态顶栏：字幕开关 + 更多（与底部行不重复的入口）
+    private var embeddedTopBar: some View {
+        HStack(spacing: 8) {
+            Spacer()
+            GlassIconButton(
+                systemName: captionsOn ? "captions.bubble.fill" : "captions.bubble",
+                active: captionsOn, label: "字幕开关") {
+                captionsOn.toggle()
+                showHUD(icon: captionsOn ? "captions.bubble.fill" : "captions.bubble",
+                        text: captionsOn ? "字幕开" : "字幕关")
+                pokeControls()
+            }
+            Menu {
+                Button { coordinator.showQuickSheet = true } label: {
+                    Label("字幕与模型微调", systemImage: "slider.horizontal.3")
+                }
+                Button { coordinator.showDebugSheet = true } label: {
+                    Label("识别调试日志", systemImage: "terminal")
+                }
+                Divider()
+                Button { showMiniPlayer = true } label: {
+                    Label("画中画小窗", systemImage: "pip.enter")
+                }
+                Button { takeScreenshot() } label: {
+                    Label("截屏（含字幕）", systemImage: "camera")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(
+                        Color.white.opacity(0.12), lineWidth: 0.5))
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel("更多")
+        }
+        .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 18)
+        .background(LinearGradient(
+            colors: [.black.opacity(0.55), .clear],
+            startPoint: .top, endPoint: .bottom))
+    }
+
+    private var sleepMenuButton: some View {
+        Menu {
+            ForEach([SleepOption.off, .minutes(15), .minutes(30), .atFinish],
+                    id: \.label) { option in
+                Button {
+                    setSleepTimer(option)
+                    pokeControls()
+                } label: {
+                    if coordinator.sleepOption == option {
+                        Label(option.label, systemImage: "checkmark")
+                    } else {
+                        Text(option.label)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "clock")
+                    .font(.system(size: 16, weight: .medium))
+                if let countdown = coordinator.sleepCountdownLabel {
+                    Text(countdown).font(.caption2.bold().monospacedDigit())
+                }
+            }
+            .foregroundStyle(coordinator.sleepOption.isActive
+                             ? SublyTheme.accent : .white)
+            .frame(minWidth: 40, minHeight: 40)
+            .padding(.horizontal, coordinator.sleepOption.isActive ? 6 : 0)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(
+                Color.white.opacity(coordinator.sleepOption.isActive ? 0.35 : 0.12),
+                lineWidth: 0.5))
+            .contentShape(Capsule())
+        }
+        .accessibilityLabel("定时关闭")
+    }
+
+    /// 截屏：快门闪烁 + 合成当前双语字幕存相册 + Toast
+    private func takeScreenshot() {
+        coordinator.screenshotFlash = true
+        Task {
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            coordinator.screenshotFlash = false
+        }
+        var captionTexts: [String] = []
+        if captionsOn, let line = captions.lines.last {
+            if displayMode != .chineseOnly || line.translated == nil {
+                captionTexts.append(line.original)
+            }
+            if displayMode != .originalOnly, let translated = line.translated {
+                captionTexts.append(translated)
+            }
+        }
+        vm.captureScreenshot(captionLines: captionTexts) { message in
+            showHUD(icon: "camera.fill", text: message)
+        }
+    }
+
+    /// 底部 HUD：引擎状态行 + 三层进度 + 播控操作行
+    private func bottomHUD(fullscreen: Bool) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 6) {
+                Circle().fill(captions.isReady ? SublyTheme.ready : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text((WhisperModel(rawValue: modelRaw) ?? .small).shortName)
+                    .font(.caption.weight(.semibold)).lineLimit(1)
+                if prefetchOn, vm.duration > 0 {
+                    Text("预识别 +\(max(0, Int(captions.coveredUntil - vm.currentTime)))s")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(SublyTheme.ready)
+                }
+                Text("双击±10s · 长按倍速 · 横拖进度")
+                    .font(.caption2).foregroundStyle(.white.opacity(0.65))
+                    .lineLimit(1)
+                Spacer()
+                Text("\(format(scrubPreview ?? vm.currentTime)) / \(format(vm.duration))")
+                    .font(.caption.monospacedDigit())
+            }
+            .foregroundStyle(.white)
+
+            ThreeLayerSeekBar(
+                duration: vm.duration,
+                currentTime: vm.currentTime,
+                bufferedUntil: vm.bufferedUntil,
+                coveredUntil: captions.coveredUntil,
+                onScrubPreview: { target in
+                    scrubPreview = target
+                    showHUD(icon: "arrow.left.and.right",
+                            text: "\(format(target)) / \(format(vm.duration))",
+                            sticky: true)
+                },
+                onSeek: { target in
+                    scrubPreview = nil
+                    vm.seek(to: target)
+                    hudText = nil
+                    pokeControls()
+                })
+
+            HStack(spacing: 14) {
+                Button { vm.seek(by: -10); pokeControls() } label: {
+                    Image(systemName: "gobackward.10").font(.title3)
+                }
+                .accessibilityLabel("后退 10 秒")
+                Button { vm.togglePlay(); pokeControls() } label: {
+                    Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .frame(width: 44, height: 44)
+                        .background(Color.white, in: Circle())
+                }
+                .accessibilityLabel(vm.isPlaying ? "暂停" : "播放")
+                Button { vm.seek(by: 10); pokeControls() } label: {
+                    Image(systemName: "goforward.10").font(.title3)
+                }
+                .accessibilityLabel("前进 10 秒")
+
+                Spacer()
+
+                Button {
+                    coordinator.rotate90()
+                    showHUD(icon: "rotate.right",
+                            text: "画面旋转 \(coordinator.rotation)°")
+                    pokeControls()
+                } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: "rotate.right")
+                        if coordinator.rotation != 0 {
+                            Text("\(coordinator.rotation)°")
+                                .font(.caption2.bold().monospacedDigit())
+                        }
+                    }
+                    .foregroundStyle(coordinator.rotation != 0
+                                     ? SublyTheme.accent : .white)
+                }
+                .accessibilityLabel("画面旋转 90 度")
+
+                Button {
+                    let modes = ["适应", "填充", "拉伸"]
+                    let next = modes[((modes.firstIndex(of: aspectModeRaw) ?? 0) + 1) % modes.count]
+                    aspectModeRaw = next
+                    showHUD(icon: "aspectratio", text: "画面比例：\(next)")
+                    pokeControls()
+                } label: {
+                    Text(aspectModeRaw).font(.caption.weight(.semibold))
+                }
+                .accessibilityLabel("画面比例")
+
+                Button {
+                    coordinator.mirrored.toggle()
+                    showHUD(icon: "arrow.left.and.right.righttriangle.left.righttriangle.right",
+                            text: coordinator.mirrored ? "镜像开" : "镜像关")
+                    pokeControls()
+                } label: {
+                    Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                        .foregroundStyle(coordinator.mirrored
+                                         ? SublyTheme.accent : .white)
+                }
+                .accessibilityLabel("水平镜像")
+
+                Button {
+                    let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+                    let idx = rates.firstIndex { abs($0 - vm.rate) < 0.01 } ?? 1
+                    let next = rates[(idx + 1) % rates.count]
+                    vm.setRate(next)
+                    showHUD(icon: "gauge.with.dots.needle.50percent",
+                            text: "倍速 \(String(format: "%.2g", next))x")
+                    pokeControls()
+                } label: {
+                    Text("\(vm.rate, specifier: "%.2g")x")
+                        .font(.caption.bold().monospacedDigit())
+                }
+                .accessibilityLabel("倍速切换")
+
+                Button {
+                    captionsOn.toggle()
+                    showHUD(icon: captionsOn
+                            ? "captions.bubble.fill" : "captions.bubble",
+                            text: captionsOn ? "字幕开" : "字幕关")
+                    pokeControls()
+                } label: {
+                    Image(systemName: captionsOn
+                          ? "captions.bubble.fill" : "captions.bubble")
+                        .foregroundStyle(captionsOn ? SublyTheme.accent : .white)
+                }
+                .accessibilityLabel("字幕开关")
+
+                Button {
+                    coordinator.showQuickSheet = true
+                    pokeControls()
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .accessibilityLabel("字幕与模型快捷微调")
+
+                if !fullscreen {
+                    Button { showFullscreen = true } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .accessibilityLabel("全屏")
+                }
+            }
+            .foregroundStyle(.white)
+            .font(.body)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 22).padding(.bottom, fullscreen ? 14 : 8)
+        .background(LinearGradient(
+            colors: [.clear, .black.opacity(0.85)],
+            startPoint: .top, endPoint: .bottom))
+    }
+
+    private func showHUD(icon: String, text: String, sticky: Bool = false,
+                         style: HUDStyle = .center,
+                         barValue: Double? = nil, barColor: Color = .white) {
         hudIcon = icon
         hudText = text
+        hudStyle = style
+        hudBarValue = barValue
+        hudBarColor = barColor
         hudTask?.cancel()
         guard !sticky, !longPressing else { return }
         hudTask = Task {
@@ -799,18 +1032,65 @@ struct ContentView: View {
     }
 
     private func pokeControls() {
-        controlsVisible = true
+        coordinator.controlsVisible = true
         scheduleControlsHide()
     }
 
     private func scheduleControlsHide() {
         Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            if vm.isPlaying, !locked { controlsVisible = false }
+            if vm.isPlaying, !coordinator.locked {
+                coordinator.controlsVisible = false
+            }
         }
     }
 
-    /// 字幕与模型快捷微调（原型 BottomSheet）：播放中不离开画面调整
+
+    /// 已下载模型快捷胶囊：一键热切换，不退出播放
+    @ViewBuilder
+    private var modelCapsules: some View {
+        let downloaded = WhisperModel.allCases.filter {
+            (captions.modelSizes[$0] ?? 0) > 0
+        }
+        if downloaded.isEmpty {
+            Text("暂无已下载模型，去设置页下载")
+                .font(.footnote).foregroundStyle(.secondary)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(downloaded) { model in
+                        modelCapsule(model)
+                    }
+                }
+            }
+        }
+    }
+
+    private func modelCapsule(_ model: WhisperModel) -> some View {
+        let active = captions.activeModel == model || modelRaw == model.rawValue
+        return Button {
+            modelRaw = model.rawValue
+            retryModel(force: true)
+        } label: {
+            HStack(spacing: 4) {
+                if active {
+                    Circle().fill(SublyTheme.ready).frame(width: 6, height: 6)
+                }
+                Text(model.shortName)
+                    .font(.footnote.weight(active ? .semibold : .regular))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(active ? SublyTheme.accent.opacity(0.16)
+                        : Color.primary.opacity(0.06), in: Capsule())
+            .overlay(Capsule().strokeBorder(
+                active ? SublyTheme.accent.opacity(0.5)
+                    : Color.primary.opacity(0.08), lineWidth: 0.5))
+            .foregroundStyle(active ? SublyTheme.accent : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 字幕与模型快捷微调（PlayerQuickAdjustSheet）：不离开画面调整
     private var quickSheet: some View {
         NavigationStack {
             ScrollView {
@@ -822,14 +1102,23 @@ struct ContentView: View {
                                 ForEach(CaptionDisplayMode.allCases) {
                                     Text($0.rawValue).tag($0.rawValue)
                                 }
-                            }.pickerStyle(.menu).frame(maxWidth: .infinity)
+                            }.pickerStyle(.segmented)
                         }
                         SettingsCardRow {
                             Picker("字幕位置", selection: $positionRaw) {
                                 ForEach(CaptionPosition.allCases) {
                                     Text($0.rawValue).tag($0.rawValue)
                                 }
-                            }.pickerStyle(.menu).frame(maxWidth: .infinity)
+                            }.pickerStyle(.segmented)
+                        }
+                        SettingsCardRow {
+                            HStack { Text("字幕延迟").frame(width: 72, alignment: .leading)
+                                Slider(value: $captionDelay, in: -5...5, step: 0.5)
+                                Text(String(format: "%+.1fs", captionDelay))
+                                    .monospacedDigit().frame(width: 52, alignment: .trailing)
+                                Button("归零") { captionDelay = 0 }
+                                    .font(.footnote)
+                                    .disabled(captionDelay == 0) }
                         }
                         SettingsCardRow {
                             HStack { Text("字号").frame(width: 72, alignment: .leading)
@@ -841,6 +1130,9 @@ struct ContentView: View {
                                 Slider(value: $captionOpacity, in: 0...1, step: 0.05)
                                 Text("\(Int(captionOpacity * 100))%").monospacedDigit() }
                         }
+                    }
+                    SectionCard(title: "识别模型（已下载，点按热切换）") {
+                        SettingsCardRow(isLast: true) { modelCapsules }
                     }
                     SectionCard(title: "识别") {
                         SettingsCardRow {
@@ -856,12 +1148,12 @@ struct ContentView: View {
                         SettingsCardRow {
                             Button("重新识别当前段") {
                                 _ = captions.reRecognizeCurrentSegment()
-                                showQuickSheet = false
+                                coordinator.showQuickSheet = false
                             }
                         }
                         SettingsCardRow(isLast: true) {
                             Button("导出双语 SRT") {
-                                showQuickSheet = false
+                                coordinator.showQuickSheet = false
                                 exportBilingualSRT()
                             }
                         }
@@ -876,13 +1168,12 @@ struct ContentView: View {
                         }
                         SettingsCardRow(isLast: true) {
                             Picker("定时关闭", selection: Binding(
-                                get: { sleepMinutes },
-                                set: { setSleepTimer(minutes: $0) })) {
-                                Text("关闭").tag(0)
-                                Text("15 分").tag(15)
-                                Text("30 分").tag(30)
-                                Text("45 分").tag(45)
-                                Text("60 分").tag(60)
+                                get: { coordinator.sleepOption },
+                                set: { setSleepTimer($0) })) {
+                                Text("关闭").tag(SleepOption.off)
+                                Text("15 分").tag(SleepOption.minutes(15))
+                                Text("30 分").tag(SleepOption.minutes(30))
+                                Text("播完").tag(SleepOption.atFinish)
                             }.pickerStyle(.segmented)
                         }
                     }
@@ -894,7 +1185,7 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showQuickSheet = false }
+                    Button("完成") { coordinator.showQuickSheet = false }
                 }
             }
         }
@@ -902,130 +1193,10 @@ struct ContentView: View {
     }
 
     private var fullscreenView: some View {
-        ZStack(alignment: .bottom) {
-            Color.black.ignoresSafeArea()
+        FullScreenPlayerView(errorMessage: vm.errorMessage) {
             videoArea(fullscreen: true)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            VStack(spacing: 0) {
-                HStack {
-                    Button { showFullscreen = false } label: {
-                        Image(systemName: "chevron.left").font(.title3.bold())
-                            .frame(width: 40, height: 44)
-                            .contentShape(Rectangle())
-                    }.foregroundStyle(.white)
-                    .accessibilityLabel("退出全屏并返回原页面")
-                    if !currentMediaTitle.isEmpty {
-                        Text(currentMediaTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white).lineLimit(1)
-                            .shadow(radius: 3)
-                    }
-                    Spacer()
-                    Button {
-                        // 按实际方向切换，状态脱节时也不会点一次没反应
-                        fullscreenLandscape = !OrientationController.isLandscapeNow
-                        OrientationController.set(fullscreenLandscape ? .landscape : .portrait)
-                        showHUD(icon: "rectangle.portrait.rotate",
-                                text: fullscreenLandscape ? "横屏" : "竖屏")
-                        pokeControls()
-                    } label: {
-                        Image(systemName: "rectangle.portrait.rotate").font(.title3)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }.foregroundStyle(.white)
-                    .accessibilityLabel("切换横竖屏")
-                }
-                .padding(.horizontal, 16).padding(.top, 8)
-                Spacer()
-                if let error = vm.errorMessage {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 14).padding(.vertical, 10)
-                        .background(Color.red.opacity(0.75),
-                                    in: RoundedRectangle(cornerRadius: 12))
-                        .padding(.horizontal, 20).padding(.bottom, 90)
-                }
-            }
-            .zIndex(10)
         }
-        .onAppear {
-            fullscreenLandscape = true
-            OrientationController.set(.landscape)
-        }
-        .onDisappear { OrientationController.set(.portrait) }
-    }
-
-    // MARK: - 控制条
-
-    private var controlBar: some View {
-        VStack(spacing: 4) {
-            // 三层进度：缓冲（灰）/ 预识别领先（绿）/ 已播（靛蓝）
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.22))
-                    if vm.duration > 0 {
-                        Capsule().fill(Color.white.opacity(0.45))
-                            .frame(width: geo.size.width
-                                   * min(max(vm.bufferedUntil / vm.duration, 0), 1))
-                        Capsule().fill(SublyTheme.ready.opacity(0.85))
-                            .frame(width: geo.size.width
-                                   * min(max(captions.coveredUntil / vm.duration, 0), 1))
-                        Capsule().fill(SublyTheme.accent)
-                            .frame(width: geo.size.width
-                                   * min(max(vm.currentTime / vm.duration, 0), 1))
-                    }
-                }
-            }
-            .frame(height: 4)
-            .padding(.horizontal, 2)
-        HStack(spacing: 10) {
-            Button { vm.seek(by: -10); pokeControls() } label: {
-                Image(systemName: "gobackward.10")
-            }
-            Button { vm.togglePlay(); pokeControls() } label: {
-                Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill").font(.title3)
-            }
-            Button { vm.seek(by: 10); pokeControls() } label: {
-                Image(systemName: "goforward.10")
-            }
-            Text(format(scrubbing ? scrubValue : vm.currentTime)).font(.caption.monospacedDigit())
-            Slider(value: Binding(
-                get: { scrubbing ? scrubValue : vm.currentTime },
-                set: { scrubValue = $0 }
-            ), in: 0...max(vm.duration, 1)) { editing in
-                scrubbing = editing
-                if editing {
-                    showHUD(icon: "arrow.left.and.right",
-                            text: "\(format(scrubValue)) / \(format(vm.duration))",
-                            sticky: true)
-                } else {
-                    vm.seek(to: scrubValue)
-                    hudText = nil
-                    pokeControls()
-                }
-            }
-            .onChange(of: scrubValue) { _, value in
-                if scrubbing {
-                    showHUD(icon: "arrow.left.and.right",
-                            text: "\(format(value)) / \(format(vm.duration))",
-                            sticky: true)
-                }
-            }
-            Text(format(vm.duration)).font(.caption.monospacedDigit())
-            Menu("\(vm.rate, specifier: "%.2g")x") {
-                ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { r in
-                    Button("\(r, specifier: "%.2g")x") { vm.setRate(r) }
-                }
-            }.font(.caption)
-            if !showFullscreen {
-                Button { showFullscreen = true } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                }
-            }
-        }
-        }
+        .onAppear { fullscreenLandscape = true }
     }
 
     // MARK: - 字幕快速菜单（播放时切换）
@@ -1755,7 +1926,7 @@ struct ContentView: View {
                                 isDirectory: false, isVideo: file.isVideo,
                                 isSRT: file.url.pathExtension.lowercased() == "srt") {
                             if file.isVideo {
-                                play(file.url.absoluteString)
+                                play(file.url.absoluteString, source: "本地文件")
                                 showFullscreen = true
                             } else if file.url.pathExtension.lowercased() == "srt" {
                                 setLocalSRTReference(file.url)
@@ -1857,7 +2028,7 @@ struct ContentView: View {
                     NavigationLink {
                         DirectoryView(title: root.name, directory: root.url,
                                       onPlay: { url in
-                                          play(url.absoluteString)
+                                          play(url.absoluteString, source: "本地文件")
                                           showFullscreen = true
                                       },
                                       onShare: { shareItem = ShareItem(url: $0) })
@@ -1921,7 +2092,8 @@ struct ContentView: View {
                 nasError = "WebDAV 文件地址无效"
                 return
             }
-            play(url.absoluteString, headers: WebDAVClient.authHeaders(mount))
+            play(url.absoluteString, headers: WebDAVClient.authHeaders(mount),
+                 source: "WebDAV NAS")
             showFullscreen = true
         case .smb:
             Task {
@@ -1931,6 +2103,7 @@ struct ContentView: View {
                                                    path: entry.path,
                                                    size: entry.size)
                     let asset = loader.makeAsset(fileName: entry.name)
+                    coordinator.setMedia(title: entry.name, source: "SMB NAS")
                     vm.loadSMB(asset: asset, loader: loader,
                                displayURL: "smb://\(mount.host)\(entry.path)")
                     showFullscreen = true
@@ -2648,12 +2821,14 @@ struct ContentView: View {
         captions.resumePrefetchIfNeeded()
     }
 
-    private func play(_ raw: String, headers: [String: String] = [:]) {
+    private func play(_ raw: String, headers: [String: String] = [:],
+                      source: String = "直链") {
         let url = raw.trimmingCharacters(in: .whitespaces)
         guard !url.isEmpty else { return }
         if let u = URL(string: url) {
             let file = u.lastPathComponent.removingPercentEncoding ?? u.lastPathComponent
-            currentMediaTitle = file.isEmpty ? (u.host ?? url) : file
+            coordinator.setMedia(
+                title: file.isEmpty ? (u.host ?? url) : file, source: source)
         }
         vm.load(urlString: url, headers: headers)
         // 播放 artplayer 示例时自动加载官方参考字幕（调试对照）

@@ -364,7 +364,9 @@ final class PlayerViewModel: ObservableObject {
 
     // MARK: - 截图保存到相册
 
-    func captureScreenshot(completion: @escaping (String) -> Void) {
+    /// 截帧并合成当前双语字幕（captionLines 为空则纯画面）后存相册
+    func captureScreenshot(captionLines: [String] = [],
+                           completion: @escaping (String) -> Void) {
         guard let asset = player.currentItem?.asset else {
             completion("还没有可截图的视频")
             return
@@ -384,13 +386,70 @@ final class PlayerViewModel: ObservableObject {
                     Task { @MainActor in completion("没有相册权限，请在系统设置里允许添加照片") }
                     return
                 }
+                let finalImage = Self.compositeCaptions(
+                    onto: UIImage(cgImage: image), lines: captionLines)
                 PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.creationRequestForAsset(from: UIImage(cgImage: image))
+                    PHAssetChangeRequest.creationRequestForAsset(from: finalImage)
                 } completionHandler: { success, _ in
                     Task { @MainActor in
                         completion(success ? "截图已保存到相册" : "保存到相册失败")
                     }
                 }
+            }
+        }
+    }
+    /// 把字幕行合成到截图底部：半透明黑底圆角条 + 白字居中，
+    /// 字号按图宽比例缩放，长句自动缩字号适配
+    nonisolated private static func compositeCaptions(onto image: UIImage,
+                                          lines: [String]) -> UIImage {
+        let texts = lines.filter { !$0.isEmpty }
+        guard !texts.isEmpty else { return image }
+        let size = image.size
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { _ in
+            image.draw(at: .zero)
+            let baseFont = max(size.width * 0.032, 14)
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .center
+            var rendered: [(String, [NSAttributedString.Key: Any], CGSize)] = []
+            for (i, text) in texts.enumerated() {
+                // 末行（译文）更大更粗，原文行略小
+                let fontSize = i == texts.count - 1 ? baseFont : baseFont * 0.82
+                let font = UIFont.systemFont(
+                    ofSize: fontSize,
+                    weight: i == texts.count - 1 ? .semibold : .regular)
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: font, .foregroundColor: UIColor.white,
+                    .paragraphStyle: paragraph,
+                ]
+                let bound = (text as NSString).boundingRect(
+                    with: CGSize(width: size.width * 0.88, height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin], attributes: attrs,
+                    context: nil).size
+                rendered.append((text, attrs, bound))
+            }
+            let padX = size.width * 0.02
+            let padY = baseFont * 0.35
+            let lineGap = baseFont * 0.18
+            let blockWidth = min(size.width * 0.92,
+                                 (rendered.map(\.2.width).max() ?? 0) + padX * 2)
+            let blockHeight = rendered.reduce(0) { $0 + $1.2.height }
+                + lineGap * CGFloat(max(rendered.count - 1, 0)) + padY * 2
+            let blockRect = CGRect(
+                x: (size.width - blockWidth) / 2,
+                y: size.height - blockHeight - size.height * 0.045,
+                width: blockWidth, height: blockHeight)
+            UIColor.black.withAlphaComponent(0.55).setFill()
+            UIBezierPath(roundedRect: blockRect,
+                         cornerRadius: baseFont * 0.45).fill()
+            var y = blockRect.minY + padY
+            for (text, attrs, bound) in rendered {
+                (text as NSString).draw(
+                    in: CGRect(x: blockRect.minX + padX, y: y,
+                               width: blockWidth - padX * 2,
+                               height: bound.height),
+                    withAttributes: attrs)
+                y += bound.height + lineGap
             }
         }
     }

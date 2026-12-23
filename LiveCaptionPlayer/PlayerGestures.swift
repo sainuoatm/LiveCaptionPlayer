@@ -43,7 +43,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
             double.numberOfTapsRequired = 2
             single.require(toFail: double)
             let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-            longPress.minimumPressDuration = 0.45
+            longPress.minimumPressDuration = 0.35
             let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
             pan.delegate = self
             for recognizer in [single, double, longPress, pan] {
@@ -95,7 +95,7 @@ struct PlayerGestureOverlay: UIViewRepresentable {
                     callbacks?.onPanSeekPreview(seconds)
                 case .brightness:
                     let delta = Double(-translation.y / max(bounds.height, 1))
-                    UIScreen.main.brightness = min(max(lastBrightness + CGFloat(delta), 0), 1)
+                    UIScreen.main.brightness = min(max(lastBrightness + CGFloat(delta), 0.2), 1)
                     callbacks?.onPanVertical(true, Double(UIScreen.main.brightness))
                 case .volume:
                     let delta = Float(-translation.y / max(bounds.height, 1))
